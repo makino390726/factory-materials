@@ -2763,7 +2763,7 @@ export default function WorkOrderCostPage() {
       partIndirect += Math.round(source.reduce((sum, item) => sum + Number(item.indirect_cost || 0), 0) * qty)
     }
     const effectiveLaborCost = headerLaborCost
-    const laborIndirect = toNumber(laborIndirectCost)
+    const laborIndirect = headerLaborIndirectCost
     const headerPayload = {
       total_material_cost: material,
       total_labor_cost: effectiveLaborCost,
@@ -2925,9 +2925,9 @@ export default function WorkOrderCostPage() {
     const headerPayload = {
       total_material_cost: partRows.reduce((s, r) => s + toNumber(r.material_cost), 0),
       total_labor_cost: effectiveLaborCost,
-      total_indirect_cost: toNumber(laborIndirectCost),
+      total_indirect_cost: headerLaborIndirectCost,
       total_cost:
-        effectiveLaborCost + toNumber(laborIndirectCost) + partRows.reduce((s, r) => s + toNumber(r.material_cost) + toNumber(r.labor_cost) + toNumber(r.indirect_cost), 0),
+        effectiveLaborCost + headerLaborIndirectCost + partRows.reduce((s, r) => s + toNumber(r.material_cost) + toNumber(r.labor_cost) + toNumber(r.indirect_cost), 0),
       ...(mode === 'line' ? { fiscal_year: fiscalYear } : {}),
     }
 
@@ -3090,7 +3090,7 @@ export default function WorkOrderCostPage() {
               : effectiveLaborCost
             const indirect = keepOrderLabor
               ? Number(checkJson.header?.total_indirect_cost || 0)
-              : toNumber(laborIndirectCost)
+              : headerLaborIndirectCost
             itemsToSave = merged
             headerToSave = {
               total_material_cost: material,
@@ -3397,6 +3397,10 @@ export default function WorkOrderCostPage() {
   }
 
   const headerLaborCost = isAutoLaborMode ? calculateAutoLaborCost() : toNumber(laborCost)
+  // 工賃欄の金額と同じ基準で間接費を出す。保存済みの 0 や読込の遅れで 40% が消えないようにする。
+  const headerLaborIndirectCost = isPartWithoutLine
+    ? 0
+    : calcLaborIndirectFromLabor(headerLaborCost, fiscalYear)
   const partMaterialTotal = partRows.reduce((sum, row) => sum + toNumber(row.material_cost), 0)
   const partLaborTotal = partRows.reduce((sum, row) => sum + toNumber(row.labor_cost), 0)
   const partIndirectTotal = partRows.reduce((sum, row) => sum + toNumber(row.indirect_cost), 0)
@@ -3447,8 +3451,8 @@ export default function WorkOrderCostPage() {
   const indirectTotal = mode === 'line'
     ? isPartWithoutLine
       ? Math.round(partIndirectTotal)
-      : toNumber(laborIndirectCost) + lineInstructionPartIndirect
-    : toNumber(laborIndirectCost) + Math.round(partIndirectTotal * constituentQty)
+      : headerLaborIndirectCost + lineInstructionPartIndirect
+    : headerLaborIndirectCost + Math.round(partIndirectTotal * constituentQty)
   const grandTotal = materialTotal + laborTotal + indirectTotal
 
   const qtyMaterialTotal = Math.round(materialTotal * productionQty)
@@ -4512,6 +4516,17 @@ export default function WorkOrderCostPage() {
                   <>
                     <p className="text-sm text-slate-400">型式: {selectedOrder?.model || '-'}</p>
                     <p className="text-sm text-slate-400">数量: {selectedOrder?.qty?.toLocaleString() || '-'}</p>
+                    {!isPartWithoutLine && (headerLaborCost > 0 || (effectiveDurationMinutes != null && effectiveDurationMinutes > 0)) && (
+                      <p className="text-sm text-rose-200">
+                        工費
+                        {effectiveDurationMinutes != null && effectiveDurationMinutes > 0
+                          ? ` ${effectiveDurationMinutes.toLocaleString('ja-JP')}分`
+                          : ''}
+                        {` ¥${headerLaborCost.toLocaleString('ja-JP')}`}
+                        {` ／ 間接費 ¥${headerLaborIndirectCost.toLocaleString('ja-JP')}`}
+                        {`（${Math.round(laborIndirectRateForFiscalYear(fiscalYear) * 100)}%）`}
+                      </p>
+                    )}
                     {reusePastCost && sourceWorkOrderId && (
                       <p className="text-sm text-amber-300">
                         準用元: {sourceWorkOrder?.order_no ||
@@ -4670,7 +4685,14 @@ export default function WorkOrderCostPage() {
                         <div className="mt-1 text-xs text-cyan-200">機種工費に含む</div>
                       </div>
                     ) : (
+                    <>
                     <div>{effectiveDurationMinutes ?? '-'} 分</div>
+                    {headerLaborIndirectCost > 0 && (
+                      <div className="mt-1 text-xs font-semibold text-rose-100">
+                        間接費 ¥{headerLaborIndirectCost.toLocaleString('ja-JP')}
+                      </div>
+                    )}
+                    </>
                     )}
                     {mode === 'order' && orderReportTotalMinutes > 0 && (
                       <div className="mt-1 text-xs text-rose-200/80">
@@ -4721,14 +4743,14 @@ export default function WorkOrderCostPage() {
                     <input
                       type="number"
                       min="0"
-                      value={isPartWithoutLine ? 0 : laborIndirectCost}
+                      value={headerLaborIndirectCost}
                       readOnly
                       title={isPartWithoutLine ? '工費は機種工費に含むため 0' : '工賃×年度率で自動計算（27年度以降は40%）'}
                       className="w-24 rounded-lg border-2 border-rose-600 bg-slate-800 text-rose-200 px-3 py-2 text-right font-medium shadow-sm cursor-not-allowed [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                     />
                   </td>
                   <td className="py-4 pr-4 font-bold text-lg text-rose-300">
-                    {(isPartWithoutLine ? 0 : headerLaborCost + toNumber(laborIndirectCost)).toLocaleString()}
+                    {(headerLaborCost + headerLaborIndirectCost).toLocaleString()}
                   </td>
                   <td className="py-4 pr-4 text-slate-500 text-center">-</td>
                 </tr>

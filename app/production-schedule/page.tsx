@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { getCurrentFiscalYear } from '@/lib/fiscal-year'
+import { calcLaborIndirectFromLabor } from '@/lib/labor-indirect-rate'
 import {
   PRODUCT_CATEGORIES,
   inferProductCategory,
@@ -41,6 +42,7 @@ type CostListModel = {
   display_name: string
   st_minutes: number
   st_labor_cost: number
+  st_indirect_cost: number
   realtime_label: string | null
 }
 
@@ -233,7 +235,9 @@ function costModelLabel(row: CostListModel, names: Record<string, string>) {
   const name = masterModelName(row.model, names)
   const title = name !== code ? `${code} ${name}` : code
   if (row.st_minutes > 0) {
-    return `${title} / ${row.st_minutes}分 / 工費 ${yen(row.st_labor_cost)}`
+    const indirect =
+      row.st_indirect_cost > 0 ? ` / 間接費 ${yen(row.st_indirect_cost)}` : ''
+    return `${title} / ${row.st_minutes}分 / 工費 ${yen(row.st_labor_cost)}${indirect}`
   }
   return `${title} / 工費の時間なし`
 }
@@ -411,6 +415,11 @@ export default function ProductionSchedulePage() {
             display_name: String(row.display_name || row.model || ''),
             st_minutes: Number(row.st_minutes || 0),
             st_labor_cost: Number(row.st_labor_cost || 0),
+            st_indirect_cost: (() => {
+              const saved = Number(row.st_indirect_cost || 0)
+              const labor = Number(row.st_labor_cost || 0)
+              return saved > 0 ? saved : calcLaborIndirectFromLabor(labor, fiscalYear)
+            })(),
             realtime_label: row.realtime_label || null,
           }))
           .filter((row: CostListModel) => row.model)
@@ -1457,6 +1466,14 @@ export default function ProductionSchedulePage() {
                                 ? ` / 計 ${yen(lot.unit_labor_cost * lot.quantity)}`
                                 : ''}
                             </div>
+                            {Number(lot.unit_indirect_cost || 0) > 0 && (
+                              <div className="text-[11px] text-orange-200">
+                                間接費 {yen(Number(lot.unit_indirect_cost))}
+                                {lot.quantity > 0
+                                  ? ` / 計 ${yen(Number(lot.unit_indirect_cost) * lot.quantity)}`
+                                  : ''}
+                              </div>
+                            )}
                           </>
                         ) : (
                           '—'

@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import FiscalYearSelect from '@/app/components/FiscalYearSelect'
 import { formatFiscalYearLabel, getCurrentFiscalYear } from '@/lib/fiscal-year'
+import { calcLaborIndirectFromLabor, laborIndirectRateForFiscalYear } from '@/lib/labor-indirect-rate'
 import { isModelInstructionOrderNo } from '@/lib/model-instruction-orders'
 import { buildProcessManagementPath } from '@/lib/process-management'
 
@@ -915,6 +916,12 @@ export default function WorkOrdersPage() {
                       (Number(formData.standard_duration_minutes) / 480) * 17810
                     ).toLocaleString()}
                     （{formData.standard_duration_minutes}分）
+                    {' ／ 間接費: ¥'}
+                    {calcLaborIndirectFromLabor(
+                      Math.round((Number(formData.standard_duration_minutes) / 480) * 17810),
+                      fiscalYear
+                    ).toLocaleString()}
+                    {`（${Math.round(laborIndirectRateForFiscalYear(fiscalYear) * 100)}%）`}
                   </p>
                 )}
               </div>
@@ -1393,12 +1400,35 @@ export default function WorkOrdersPage() {
                         <td className="py-3 pr-4">{order.bom_model || '-'}</td>
                         <td className="py-3 pr-4">{order.qty || '-'}</td>
                         <td className="py-3 pr-4 text-right">
-                          <div>{order.standard_duration_minutes?.toLocaleString() ?? '-'}</div>
-                          {(order.assembly_labor_cost ?? 0) > 0 && (
-                            <div className="text-xs text-cyan-700">
-                              制作工賃 ¥{Number(order.assembly_labor_cost).toLocaleString()}
-                            </div>
-                          )}
+                          {(() => {
+                            const minutes = Number(order.standard_duration_minutes || 0)
+                            const storedLabor = Number(order.assembly_labor_cost || 0)
+                            const labor =
+                              storedLabor > 0
+                                ? Math.round(storedLabor)
+                                : minutes > 0
+                                  ? Math.round((minutes / 480) * 17810)
+                                  : 0
+                            const indirect = calcLaborIndirectFromLabor(
+                              labor,
+                              Number(order.fiscal_year) || fiscalYear
+                            )
+                            return (
+                              <>
+                                <div>{minutes > 0 ? minutes.toLocaleString() : '-'}</div>
+                                {storedLabor > 0 && (
+                                  <div className="text-xs text-cyan-700">
+                                    制作工賃 ¥{storedLabor.toLocaleString()}
+                                  </div>
+                                )}
+                                {indirect > 0 && (
+                                  <div className="text-xs text-violet-700">
+                                    間接費 ¥{indirect.toLocaleString()}
+                                  </div>
+                                )}
+                              </>
+                            )
+                          })()}
                         </td>
                         <td className="py-3 pr-4">
                           <span
