@@ -3615,8 +3615,22 @@ export default function WorkOrderCostPage() {
   const qtyGrandTotal = qtyMaterialTotal + qtyLaborTotal + qtyIndirectTotal
 
   
+  const yen = (value: number) => `¥${Math.round(value).toLocaleString('ja-JP')}`
+  const printablePartRows = partRows.filter(
+    (row) =>
+      String(row.component_name || '').trim() ||
+      String(row.product_code || '').trim() ||
+      String(row.part_name || '').trim() ||
+      toNumber(row.material_cost) !== 0 ||
+      toNumber(row.labor_cost) !== 0 ||
+      toNumber(row.indirect_cost) !== 0
+  )
+  const printTitle = mode === 'order' ? 'D指令原価' : mode === 'line' ? 'L指令原価' : '製品パーツ計算'
+  const selectedModel = heaterModels.find((model) => model.model === selectedHeaterModel) || null
+
   return (
-    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(254,242,242,0.65),_transparent_60%),linear-gradient(180deg,#0f172a_0%,#111827_45%,#020617_100%)] p-6 sm:p-10">
+    <>
+    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(254,242,242,0.65),_transparent_60%),linear-gradient(180deg,#0f172a_0%,#111827_45%,#020617_100%)] p-6 sm:p-10 print:hidden">
       <div className="mx-auto max-w-[1600px]">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between mb-8">
           <div>
@@ -3660,11 +3674,20 @@ export default function WorkOrderCostPage() {
               )
             )}
           </div>
-          <Link href="/">
-            <button className="px-6 py-2 rounded-full border border-rose-300/50 text-rose-100 hover:border-rose-200 hover:text-white transition">
-              ← ホーム
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="px-6 py-2 rounded-full border border-sky-300/60 bg-sky-900/40 text-sky-100 hover:border-sky-200 hover:text-white transition"
+            >
+              印刷
             </button>
-          </Link>
+            <Link href="/">
+              <button className="px-6 py-2 rounded-full border border-rose-300/50 text-rose-100 hover:border-rose-200 hover:text-white transition">
+                ← ホーム
+              </button>
+            </Link>
+          </div>
         </div>
 
         <div className="bg-slate-900/95 rounded-3xl border-2 border-slate-700 shadow-2xl p-6 sm:p-8">
@@ -5275,5 +5298,184 @@ export default function WorkOrderCostPage() {
         </div>
       </div>
     </div>
+    <div className="cost-print-sheet hidden print:block bg-white text-black">
+      <style>{`
+        @page cost-sheet {
+          size: A4 landscape;
+          margin: 1cm;
+        }
+        @media print {
+          .cost-print-sheet {
+            page: cost-sheet;
+            margin: 0;
+            padding: 0;
+          }
+          .cost-print-sheet table { width: 100%; border-collapse: collapse; }
+          .cost-print-sheet th, .cost-print-sheet td {
+            border: 1px solid #94a3b8;
+            padding: 4px 6px;
+            font-size: 11px;
+            vertical-align: top;
+          }
+          .cost-print-sheet th { background: #e2e8f0; text-align: left; }
+          .cost-print-sheet td.num, .cost-print-sheet th.num { text-align: right; }
+        }
+      `}</style>
+      <h1 className="text-xl font-bold">{printTitle}</h1>
+      <p className="mt-1 text-xs text-slate-700">
+        {mode === 'parts'
+          ? `機種: ${selectedHeaterModel || '未選択'}${selectedModel?.name ? ` ${selectedModel.name}` : ''}`
+          : formatFiscalYearLabel(fiscalYear)}
+        {' / '}
+        印刷 {new Date().toLocaleString('ja-JP')}
+      </p>
+      {mode === 'order' && (
+        <p className="mt-1 text-sm">
+          {selectedOrder
+            ? `${selectedOrder.order_no || ''} ${selectedOrder.product_name || ''} 数量 ${Number(selectedOrder.qty || 0).toLocaleString('ja-JP')}台`
+            : 'D指令未選択'}
+          {selectedBranch
+            ? ` / 枝番 ${selectedBranch.branch_no} ${selectedBranch.part_name || ''}`
+            : ''}
+        </p>
+      )}
+      {mode === 'line' && (
+        <p className="mt-1 text-sm">
+          {selectedLine?.line_code || 'L指令未選択'}
+          {selectedLinePart ? ` / ${selectedLinePart.name || selectedLinePart.id}` : ''}
+        </p>
+      )}
+      {mode === 'parts' ? (
+        <table className="mt-3">
+          <thead>
+            <tr>
+              <th>グループ</th>
+              <th>部品キー</th>
+              <th>パーツ名</th>
+              <th className="num">数量</th>
+              <th className="num">単価</th>
+              <th className="num">材料費</th>
+              <th className="num">工賃</th>
+              <th className="num">間接費</th>
+              <th className="num">合計</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredDisplayModelBomParts.map((row) => (
+              <tr key={row.part_key}>
+                <td>{row.part_group}</td>
+                <td>{row.part_key}</td>
+                <td>{row.part_name || ''}</td>
+                <td className="num">{row.bom_quantity}</td>
+                <td className="num">{yen(row.unit_cost)}</td>
+                <td className="num">{yen(row.material_cost)}</td>
+                <td className="num">{yen(row.labor_cost)}</td>
+                <td className="num">{yen(row.indirect_cost)}</td>
+                <td className="num">{yen(row.subtotal)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td colSpan={8}>総合計</td>
+              <td className="num">{yen(displayModelBomGrandTotal)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      ) : (
+        <>
+          <table className="mt-3">
+            <thead>
+              <tr>
+                <th>構成部品名</th>
+                <th>商品コード</th>
+                <th>部品名</th>
+                <th>規格</th>
+                <th className="num">数量</th>
+                <th className="num">単価</th>
+                <th className="num">材料費</th>
+                <th className="num">工賃</th>
+                <th>区分</th>
+                <th className="num">間接費</th>
+                <th className="num">合計</th>
+              </tr>
+            </thead>
+            <tbody>
+              {!isPartWithoutLine && (
+                <tr>
+                  <td>工賃</td>
+                  <td />
+                  <td>
+                    {effectiveDurationMinutes != null ? `${effectiveDurationMinutes}分` : ''}
+                    {mode === 'order' && orderReportTotalMinutes > 0
+                      ? `（日報 ${orderReportTotalMinutes}分 ÷ ${orderProductionQty}台）`
+                      : ''}
+                  </td>
+                  <td />
+                  <td className="num" />
+                  <td className="num" />
+                  <td className="num" />
+                  <td className="num">{yen(headerLaborCost)}</td>
+                  <td />
+                  <td className="num">{yen(headerLaborIndirectCost)}</td>
+                  <td className="num">{yen(headerLaborCost + headerLaborIndirectCost)}</td>
+                </tr>
+              )}
+              {printablePartRows.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.component_name}</td>
+                  <td>{row.product_code}</td>
+                  <td>{row.part_name}</td>
+                  <td>{row.spec}</td>
+                  <td className="num">{row.quantity}</td>
+                  <td className="num">{row.unit_price ? yen(toNumber(row.unit_price)) : ''}</td>
+                  <td className="num">{yen(toNumber(row.material_cost))}</td>
+                  <td className="num">{yen(isPartWithoutLine ? 0 : toNumber(row.labor_cost))}</td>
+                  <td>{row.cost_type}</td>
+                  <td className="num">{yen(toNumber(row.indirect_cost))}</td>
+                  <td className="num">
+                    {yen(
+                      isPartWithoutLine
+                        ? toNumber(row.material_cost) + toNumber(row.indirect_cost)
+                        : calculateRowTotal(row)
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <table className="mt-3">
+            <thead>
+              <tr>
+                <th />
+                <th className="num">材料費</th>
+                <th className="num">工賃</th>
+                <th className="num">間接費</th>
+                <th className="num">総合計</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>{mode === 'order' && constituentQty !== 1 ? `内訳合計（1台・構成数量 ${constituentQty}）` : '内訳合計'}</td>
+                <td className="num">{yen(materialTotal)}</td>
+                <td className="num">{yen(laborTotal)}</td>
+                <td className="num">{yen(indirectTotal)}</td>
+                <td className="num">{yen(grandTotal)}</td>
+              </tr>
+              {mode === 'order' && (
+                <tr>
+                  <td>制作数量掛け（数量 {productionQty.toLocaleString('ja-JP')}）</td>
+                  <td className="num">{yen(qtyMaterialTotal)}</td>
+                  <td className="num">{yen(qtyLaborTotal)}</td>
+                  <td className="num">{yen(qtyIndirectTotal)}</td>
+                  <td className="num">{yen(qtyGrandTotal)}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </>
+      )}
+    </div>
+    </>
   )
 }
