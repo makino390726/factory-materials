@@ -218,8 +218,64 @@ export default function WorkOrderCostPage() {
   const [searchingRowId, setSearchingRowId] = useState<string | null>(null)
   const [searchResults, setSearchResults] = useState<{[key: string]: Product[]}>({})
   const [isSearching, setIsSearching] = useState(false)
+  const [calculatedPartOptions, setCalculatedPartOptions] = useState<
+    Array<{ part_key: string; part_name: string; product_code: string; model_name?: string }>
+  >([])
+  const [calculatedPartSelected, setCalculatedPartSelected] = useState<string[]>([])
+  const [calculatedPartListOpen, setCalculatedPartListOpen] = useState(false)
+  const [calculatedPartFilter, setCalculatedPartFilter] = useState('')
+  const [calculatedPartListLoading, setCalculatedPartListLoading] = useState(false)
+  const [calculatedPartNotice, setCalculatedPartNotice] = useState<string | null>(null)
+  const [calculatedPartBusy, setCalculatedPartBusy] = useState(false)
   const timersRef = useRef<Record<string, number>>({})
   const [mode, setMode] = useState<'order' | 'line' | 'parts'>('order')
+
+  useEffect(() => {
+    if (mode !== 'order') return
+    let cancelled = false
+    const load = async () => {
+      setCalculatedPartListLoading(true)
+      try {
+        const res = await fetch('/api/heater/parts-master/calculated-cost?list=1')
+        const data = await res.json().catch(() => [])
+        if (cancelled) return
+        setCalculatedPartOptions(Array.isArray(data) ? data : [])
+      } catch (err) {
+        console.error('計算済みパーツ一覧の取得エラー', err)
+        if (!cancelled) setCalculatedPartOptions([])
+      } finally {
+        if (!cancelled) setCalculatedPartListLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [mode])
+
+  const filteredCalculatedPartOptions = useMemo(() => {
+    const query = calculatedPartFilter.trim().toLowerCase()
+    if (!query) return calculatedPartOptions
+    return calculatedPartOptions.filter((option) =>
+      option.part_key.toLowerCase().includes(query) ||
+      option.part_name.toLowerCase().includes(query) ||
+      option.product_code.toLowerCase().includes(query) ||
+      String(option.model_name || '').toLowerCase().includes(query)
+    )
+  }, [calculatedPartOptions, calculatedPartFilter])
+
+  const selectedCalculatedPartLabels = useMemo(
+    () =>
+      calculatedPartSelected.map((partKey) => {
+        const option = calculatedPartOptions.find((row) => row.part_key === partKey)
+        return {
+          partKey,
+          partName: option?.part_name || partKey,
+          modelName: option?.model_name || '',
+        }
+      }),
+    [calculatedPartOptions, calculatedPartSelected]
+  )
   const [fiscalYear, setFiscalYear] = useState(getCurrentFiscalYear)
   const [heaterModels, setHeaterModels] = useState<
     Array<{ model: string; name: string | null }>
@@ -2012,6 +2068,8 @@ export default function WorkOrderCostPage() {
           calcComponentIndirect(material, labor, costType, fiscalYear)
 
         if (key === 'cost_type') {
+          // 単価の無いパーツ原価は、読み込んだ間接費を区分で上書きしない
+          if (!(toNumber(String(updated.unit_price)) > 0)) return updated
           const materialNum = toNumber(String(updated.material_cost))
           const laborNum = toNumber(String(updated.labor_cost))
           const indirect = indirectOf(materialNum, laborNum, value)
@@ -2035,11 +2093,12 @@ export default function WorkOrderCostPage() {
             const ratio = qtyNum / baseQty
             const materialScaled = Math.round(toNumber(row.material_cost) * ratio)
             const laborScaled = Math.round(toNumber(row.labor_cost) * ratio)
+            const indirectScaled = Math.round(toNumber(row.indirect_cost) * ratio)
             return {
               ...updated,
               material_cost: String(materialScaled),
               labor_cost: String(laborScaled),
-              indirect_cost: String(indirectOf(materialScaled, laborScaled, updated.cost_type)),
+              indirect_cost: String(indirectScaled),
             }
           }
           const material = Math.round(qtyNum * priceNum)
@@ -2050,6 +2109,7 @@ export default function WorkOrderCostPage() {
 
         // 工賃や材料費が直接編集された場合: 間接費を再計算
         if (key === 'labor_cost' || key === 'material_cost') {
+          if (!(toNumber(String(updated.unit_price)) > 0)) return updated
           const materialNum = toNumber(String(updated.material_cost))
           const laborNum = toNumber(String(updated.labor_cost))
           const indirect = indirectOf(materialNum, laborNum, updated.cost_type)
@@ -2483,6 +2543,100 @@ export default function WorkOrderCostPage() {
 
   const handleAddPartRow = () => {
     setPartRows((prev) => [...prev, createPartRow()])
+  }
+
+  const toggleCalculatedPart = (partKey: string) => {
+    setCalculatedPartSelected((prev) =>
+      prev.includes(partKey) ? prev.filter((key) => key !== partKey) : [...prev, partKey]
+    )
+  }
+
+  const applyCalculatedParts = async (partKeys: string[]) => {
+    const unique = [...new Set(partKeys.map((key) => key.trim()).filter(Boolean))]
+    if (unique.length === 0 || calculatedPartBusy) return
+    setCalculatedPartBusy(true)
+    setCalculatedPartNotice(null)
+    try {
+      const loaded: PartRow[] = []
+      const shown: string[] = []
+      const missing: string[] = []
+      for (let index = 0; index < unique.length; index += 6) {
+        const chunk = unique.slice(index, index + 6)
+        const results = await Promise.all(
+          chunk.map(async (partKey) => {
+            const res = await fetch(
+              `/api/heater/parts-master/calculated-cost?part_key=${encodeURIComponent(partKey)}&fiscal_year=${fiscalYear}`
+            )
+            const data = await res.json().catch(() => ({}))
+            return { partKey, ok: res.ok, data }
+          })
+        )
+        for (const result of results) {
+          const sourceItems = Array.isArray(result.data.items) ? result.data.items : []
+          const partName = String(result.data.part_name || result.partKey)
+          if (!result.ok || !result.data.has_composition || sourceItems.length === 0) {
+            missing.push(partName)
+            continue
+          }
+          const markPart = unique.length > 1
+          loaded.push(
+            ...sourceItems.map((item: {
+              component_name?: string
+              product_code?: string
+              part_name?: string
+              spec?: string
+              quantity?: number
+              unit_price?: number
+              material_cost?: number
+              labor_cost?: number
+              indirect_cost?: number
+              cost_type?: string
+            }) => ({
+              ...createPartRow(),
+              component_name: markPart
+                ? [partName, item.component_name].filter(Boolean).join(' / ')
+                : String(item.component_name || ''),
+              product_code: String(item.product_code || ''),
+              part_name: String(item.part_name || partName),
+              spec: String(item.spec || ''),
+              quantity: String(item.quantity ?? 1),
+              unit_price: item.unit_price ? String(item.unit_price) : '',
+              material_cost: String(item.material_cost ?? 0),
+              labor_cost: String(item.labor_cost ?? 0),
+              indirect_cost: String(item.indirect_cost ?? 0),
+              cost_type: item.cost_type || '加',
+            }))
+          )
+          shown.push(`${partName} ${sourceItems.length}行`)
+        }
+      }
+      if (loaded.length > 0) {
+        setPartRows((prev) => {
+          const kept = prev.filter(
+            (row) =>
+              String(row.component_name || '').trim() ||
+              String(row.product_code || '').trim() ||
+              String(row.part_name || '').trim() ||
+              toNumber(row.material_cost) !== 0 ||
+              toNumber(row.labor_cost) !== 0 ||
+              toNumber(row.indirect_cost) !== 0
+          )
+          return [...kept, ...loaded]
+        })
+      }
+      const messages = []
+      if (shown.length > 0) messages.push(`${shown.join('、')} を表示しました`)
+      if (missing.length > 0) messages.push(`${missing.join('、')} は原価明細がありません`)
+      setCalculatedPartNotice(messages.join('。') || '選択したパーツの原価明細がありません')
+      if (shown.length > 0) {
+        setCalculatedPartListOpen(false)
+      }
+    } catch (err) {
+      console.error('計算済みパーツ適用エラー', err)
+      setCalculatedPartNotice('パーツ原価を読み込めませんでした')
+    } finally {
+      setCalculatedPartBusy(false)
+    }
   }
 
   const handleDeleteRow = (rowId: string) => {
@@ -4632,6 +4786,100 @@ export default function WorkOrderCostPage() {
                     </tbody>
                   </table>
                 </div>
+              )}
+            </div>
+          )}
+
+          {mode === 'order' && (
+            <div className="mt-8 rounded-xl border border-emerald-600/50 bg-emerald-950/30 p-4">
+              <label className="text-sm font-semibold text-emerald-200">計算済みパーツを読み込む</label>
+              <p className="mt-1 text-xs text-slate-400">
+                ドロップダウンで複数のパーツにチェックを入れると、それぞれの原価明細を下の表に続けて表示します。D指令の作業工賃はそのまま残ります。
+              </p>
+              <div className="relative mt-3 max-w-xl">
+                <button
+                  type="button"
+                  onClick={() => setCalculatedPartListOpen((open) => !open)}
+                  className="flex w-full items-center justify-between rounded-xl border-2 border-emerald-600/50 bg-slate-800 px-4 py-3 text-left text-slate-100"
+                >
+                  <span className="min-w-0 truncate">
+                    {calculatedPartListLoading
+                      ? 'パーツ一覧を読み込み中…'
+                      : selectedCalculatedPartLabels.length > 0
+                        ? selectedCalculatedPartLabels.map((item) => item.partName).join('、')
+                        : 'パーツを選択（複数可）'}
+                  </span>
+                  <span className="text-emerald-300">{calculatedPartListOpen ? '▲' : '▼'}</span>
+                </button>
+                {calculatedPartListOpen && (
+                  <div className="absolute z-50 mt-1 w-full rounded-xl border-2 border-emerald-600 bg-slate-900 shadow-2xl">
+                    <div className="border-b border-slate-700 p-2">
+                      <input
+                        value={calculatedPartFilter}
+                        onChange={(event) => setCalculatedPartFilter(event.target.value)}
+                        placeholder="機種名・パーツ名で絞り込み"
+                        className="w-full rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-sm text-slate-100"
+                      />
+                    </div>
+                    <div className="max-h-64 overflow-auto">
+                      {filteredCalculatedPartOptions.length === 0 ? (
+                        <p className="px-4 py-3 text-sm text-slate-400">
+                          {calculatedPartListLoading ? '読み込み中…' : '原価明細があるパーツがありません'}
+                        </p>
+                      ) : (
+                        filteredCalculatedPartOptions.map((option) => (
+                          <label
+                            key={option.part_key}
+                            className="flex cursor-pointer items-start gap-3 border-b border-slate-800 px-4 py-2 hover:bg-emerald-900/40"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={calculatedPartSelected.includes(option.part_key)}
+                              onChange={() => toggleCalculatedPart(option.part_key)}
+                              className="mt-1 accent-emerald-500"
+                            />
+                            <span>
+                              <span className="block text-xs font-semibold text-emerald-300">
+                                {option.model_name || '機種未設定'}
+                              </span>
+                              <span className="block text-sm font-bold text-slate-100">
+                                {option.part_name || option.part_key}
+                              </span>
+                            </span>
+                          </label>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+              {selectedCalculatedPartLabels.length > 0 && (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {selectedCalculatedPartLabels.map((item) => (
+                    <span
+                      key={item.partKey}
+                      className="rounded-full border border-emerald-500/60 bg-emerald-900/40 px-3 py-1 text-sm text-emerald-50"
+                    >
+                      {item.modelName ? `${item.modelName} / ` : ''}
+                      {item.partName}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="mt-3">
+                <button
+                  type="button"
+                  disabled={calculatedPartBusy || calculatedPartSelected.length === 0}
+                  onClick={() => void applyCalculatedParts(calculatedPartSelected)}
+                  className="rounded-xl bg-emerald-600 px-5 py-2 text-sm font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {calculatedPartBusy
+                    ? '読み込み中…'
+                    : `選択した${calculatedPartSelected.length}件の原価を表示`}
+                </button>
+              </div>
+              {calculatedPartNotice && (
+                <p className="mt-2 text-sm text-emerald-100">{calculatedPartNotice}</p>
               )}
             </div>
           )}

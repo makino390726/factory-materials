@@ -12,7 +12,9 @@ const supabase = createClient(
 export async function GET(req: Request) {
   try {
     const url = new URL(req.url)
-    const q = String(url.searchParams.get('q') || '').trim()
+    const q = String(url.searchParams.get('q') || '')
+      .trim()
+      .replace(/[%(),]/g, '')
     const limit = Math.min(Number(url.searchParams.get('limit') || '50'), 200)
     const offset = Math.max(Number(url.searchParams.get('offset') || '0'), 0)
 
@@ -24,7 +26,7 @@ export async function GET(req: Request) {
     const { data, error } = await supabase
       .from('heater_parts_master')
       .select('part_key, product_code, part_name, spec, cost_price')
-      .or(`product_code.ilike.%${q}%,part_name.ilike.%${q}%`)
+      .or(`product_code.ilike.%${q}%,part_name.ilike.%${q}%,part_key.ilike.%${q}%`)
       .order('product_code', { ascending: true })
       .range(offset, offset + limit - 1)
 
