@@ -5305,10 +5305,19 @@ export default function WorkOrderCostPage() {
           margin: 1cm;
         }
         @media print {
+          html,
+          html.dark,
+          html.light,
+          body {
+            background: #ffffff !important;
+            background-color: #ffffff !important;
+            color-scheme: light !important;
+          }
           .cost-print-sheet {
             page: cost-sheet;
             margin: 0;
             padding: 0;
+            background: #ffffff !important;
           }
           .cost-print-sheet table { width: 100%; border-collapse: collapse; }
           .cost-print-sheet th, .cost-print-sheet td {
