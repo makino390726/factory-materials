@@ -397,9 +397,24 @@ export default function WorkOrderCostPage() {
   const [branchOptions, setBranchOptions] = useState<BranchOption[]>([])
   const [selectedBranchId, setSelectedBranchId] = useState('')
   const [importFile, setImportFile] = useState<File | null>(null)
+  const [importSheet, setImportSheet] = useState('')
+  const [importSheetNames, setImportSheetNames] = useState<string[]>([])
   const [isImporting, setIsImporting] = useState(false)
-  const [importProgress, setImportProgress] = useState(0)
-  const [importStage, setImportStage] = useState('待機中')
+  const [excelAnalyzeNote, setExcelAnalyzeNote] = useState('')
+  const [excelDrafts, setExcelDrafts] = useState<
+    Array<{
+      material_name: string
+      spec: string
+      quantity: number
+      product_code: string
+      product_name: string
+      unit_price: number
+      material_cost: number
+      indirect_cost: number
+      status: 'matched' | 'choose' | 'unmatched'
+      candidates: Array<{ product_code: string; name: string; spec: string; cost_price: number }>
+    }>
+  >([])
   const [isBulkUpdatingUnitPrice, setIsBulkUpdatingUnitPrice] = useState(false)
   const [monthlyLineMinutes, setMonthlyLineMinutes] = useState<Record<string, number>>({})
   const [monthlyOrderMinutes, setMonthlyOrderMinutes] = useState<number | null>(null)
@@ -3419,131 +3434,90 @@ export default function WorkOrderCostPage() {
     alert(`移行完了: 成功 ${successCount} 件 / 失敗 ${failCount} 件`)
   }
 
-  const handleImportCostItems = async () => {
+  const handleAnalyzeExcel = async (sheet = importSheet) => {
     if (!importFile) {
-      alert('CSV/Excelファイルを選択してください')
+      alert('Excelファイルを選択してください')
       return
     }
-
-    if (!confirm('work_order_cost_items に取り込みます。master_id が既存のデータは更新（置換）されます。実行しますか？')) {
-      return
-    }
-
+    setIsImporting(true)
+    setExcelAnalyzeNote('')
     try {
-      setIsImporting(true)
-      setImportProgress(0)
-      setImportStage('アップロード中')
       const formData = new FormData()
       formData.append('file', importFile)
-
-      const result = await new Promise<any>((resolve, reject) => {
-        const xhr = new XMLHttpRequest()
-        xhr.open('POST', '/api/work-order-costs/import')
-
-        xhr.upload.onprogress = (event) => {
-          if (!event.lengthComputable) return
-          const percent = Math.min(100, Math.round((event.loaded / event.total) * 100))
-          setImportProgress(percent)
-          if (percent >= 100) {
-            setImportStage('サーバー処理中')
-          }
-        }
-
-        xhr.onload = () => {
-          const responseBody = xhr.responseText ? JSON.parse(xhr.responseText) : {}
-          if (xhr.status >= 200 && xhr.status < 300) {
-            setImportStage('反映中')
-            setImportProgress(100)
-            resolve(responseBody)
-            return
-          }
-          reject(new Error(responseBody?.error || `インポートに失敗しました (${xhr.status})`))
-        }
-
-        xhr.onerror = () => {
-          reject(new Error('ネットワークエラーでインポートに失敗しました'))
-        }
-
-        xhr.send(formData)
-      })
-
-      if (!result?.success) {
-        throw new Error(result?.error || 'インポートに失敗しました')
-      }
-
-      const summary = result?.summary
-      const unmatchedIds: string[] = Array.isArray(summary?.unmatchedMasterIds) ? summary.unmatchedMasterIds : []
-      const unmatchedDetails: Array<{ master_id: string; near_part_keys?: string[] }> = Array.isArray(summary?.unmatchedDetails)
-        ? summary.unmatchedDetails
-        : []
-      const unmatchedPreview = unmatchedDetails
-        .slice(0, 10)
-        .map((d) => `  ${d.master_id}${Array.isArray(d.near_part_keys) && d.near_part_keys.length > 0 ? ` -> 近似: ${d.near_part_keys.join(', ')}` : ''}`)
-        .join('\n')
-      alert(
-        `インポート完了\n` +
-        `- 読込行数: ${summary?.totalRows ?? 0}\n` +
-        `- 取込行数: ${summary?.importedRows ?? 0}\n` +
-        `- 更新master_id: ${summary?.updatedMasters ?? 0}\n` +
-        `- 新規master_id: ${summary?.insertedMasters ?? 0}\n` +
-        `- パーツリスト更新件数: ${summary?.partsUpdated ?? 0}\n` +
-        `- 未一致master_id件数: ${unmatchedIds.length}` +
-        (unmatchedIds.length > 0 ? `\n- 未一致master_id: ${unmatchedIds.slice(0, 20).join(', ')}` : '') +
-        (unmatchedPreview ? `\n- 未一致詳細(先頭10件):\n${unmatchedPreview}` : '')
+      formData.append('sheet', sheet)
+      formData.append('fiscal_year', String(fiscalYear))
+      const res = await fetch('/api/work-order-costs/analyze-excel', { method: 'POST', body: formData })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || '分析に失敗しました')
+      const names = Array.isArray(data.sheet_names) ? data.sheet_names.map(String) : []
+      setImportSheetNames(names)
+      setImportSheet(String(data.sheet_name || names[0] || ''))
+      setExcelDrafts(Array.isArray(data.rows) ? data.rows : [])
+      const sourceLabel = data.source === 'ai'
+        ? `AI分析（${data.model || '最新モデル'}）`
+        : '列の読取'
+      setExcelAnalyzeNote(
+        [sourceLabel, data.note].filter(Boolean).join('。')
       )
-
-      // インポート後に最新データを再取得して画面表示へ反映
-      try {
-        const refreshed = await fetch('/api/heater/parts-master')
-        if (refreshed.ok) {
-          const data = await refreshed.json()
-          if (Array.isArray(data)) {
-            const mapped = data.map((p: any, i: number) => ({
-              id: p.part_key || p.id || p.product_code || `pm-${i}`,
-              product_code: p.part_key || p.product_code || '',
-              name: p.part_name || p.name || '',
-              cost_price: p.cost_price || 0,
-            }))
-            setPartsMaster(mapped)
-          }
-        }
-
-        if (mode === 'line' && selectedPartKey) {
-          const itemRes = await fetch(`/api/work-order-costs/items-by-part-key?part_key=${encodeURIComponent(selectedPartKey)}&fiscal_year=${fiscalYear}`)
-          if (itemRes.ok) {
-            const payload = await itemRes.json()
-            const parsed = parseLineCostItemsResponse(payload)
-            setLineCostSourceYear(parsed.sourceYear)
-            if (parsed.items.length > 0) {
-              const restored = parsed.items.map((it: any) => ({
-                id: it.id || crypto.randomUUID(),
-                component_name: it.component_name || '',
-                product_code: it.product_code || '',
-                part_name: it.part_name || '',
-                spec: it.spec || '',
-                quantity: String(it.quantity || 0),
-                unit_price: String(it.unit_price || 0),
-                material_cost: String(it.material_cost || 0),
-                labor_cost: String(it.labor_cost || 0),
-                indirect_cost: String(it.indirect_cost || 0),
-                cost_type: it.cost_type || '加',
-              }))
-              setPartRows(restored)
-            }
-          }
-        }
-      } catch (refreshErr) {
-        console.error('import refresh error:', refreshErr)
-      }
-
-      setImportFile(null)
     } catch (err) {
-      console.error('cost items import error:', err)
-      alert(err instanceof Error ? err.message : 'インポートに失敗しました')
+      console.error('excel analyze error:', err)
+      alert(err instanceof Error ? err.message : '分析に失敗しました')
     } finally {
-      setImportStage('待機中')
       setIsImporting(false)
     }
+  }
+
+  const handleChooseExcelProduct = (index: number, productCode: string) => {
+    setExcelDrafts((prev) =>
+      prev.map((row, rowIndex) => {
+        if (rowIndex !== index) return row
+        const chosen = row.candidates.find((candidate) => candidate.product_code === productCode) || null
+        const unitPrice = chosen ? Number(chosen.cost_price || 0) : 0
+        const material = Math.round(row.quantity * unitPrice)
+        return {
+          ...row,
+          product_code: chosen?.product_code || '',
+          product_name: chosen?.name || '',
+          unit_price: unitPrice,
+          material_cost: material,
+          indirect_cost: calcComponentIndirect(material, 0, '加', fiscalYear),
+          status: chosen ? 'matched' : row.candidates.length > 0 ? 'choose' : 'unmatched',
+        }
+      })
+    )
+  }
+
+  const handleApplyExcelDrafts = () => {
+    if (excelDrafts.length === 0) return
+    const nextRows: PartRow[] = excelDrafts.map((row) => ({
+      ...createPartRow(),
+      component_name: row.material_name,
+      product_code: row.product_code,
+      part_name: row.product_name || row.material_name,
+      spec: row.spec,
+      quantity: String(row.quantity),
+      unit_price: row.unit_price > 0 ? String(row.unit_price) : '',
+      material_cost: String(row.material_cost || 0),
+      labor_cost: '0',
+      indirect_cost: String(row.indirect_cost || 0),
+      cost_type: '加',
+    }))
+    setPartRows((prev) => {
+      const hasExisting = prev.some(
+        (row) =>
+          String(row.component_name || '').trim() ||
+          String(row.product_code || '').trim() ||
+          String(row.part_name || '').trim() ||
+          String(row.spec || '').trim() ||
+          toNumber(row.unit_price) !== 0 ||
+          toNumber(row.material_cost) !== 0 ||
+          toNumber(row.labor_cost) !== 0 ||
+          toNumber(row.indirect_cost) !== 0
+      )
+      if (!hasExisting) return nextRows
+      return [...prev, ...nextRows]
+    })
+    setExcelAnalyzeNote(`${nextRows.length}行を既存の明細の下に追加しました。残す場合は保存してください`)
   }
 
   const calculateRowTotal = (row: PartRow) => {
@@ -5223,21 +5197,103 @@ export default function WorkOrderCostPage() {
                 </div>}
               </div>
             </div>
-            <div className="flex gap-3">
-              <input
-                type="file"
-                accept=".csv,.xlsx,.xls"
-                onChange={(e) => setImportFile(e.target.files?.[0] ?? null)}
-                className="rounded-full border-2 border-indigo-500 bg-slate-800 px-4 py-2 text-indigo-100 file:mr-3 file:rounded-full file:border-0 file:bg-indigo-600 file:px-3 file:py-1 file:font-semibold file:text-white hover:border-indigo-400"
-              />
-              <button
-                type="button"
-                onClick={handleImportCostItems}
-                disabled={isImporting || !importFile}
-                className="rounded-full border-2 border-indigo-500 bg-gradient-to-r from-indigo-800 to-indigo-700 px-6 py-3 font-bold text-indigo-100 hover:border-indigo-400 shadow-md transition disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                {isImporting ? '取込中...' : 'CSV明細取込'}
-              </button>
+            <div className="w-full rounded-xl border border-indigo-500/50 bg-indigo-950/30 p-4">
+              <p className="text-sm font-semibold text-indigo-100">Excelから原価構成を分析</p>
+              <p className="mt-1 text-xs text-slate-400">
+                材料名と数量を読み、商品マスタと照合します。単価はマスタ、材料費と間接費は自動計算です。すでに明細があるときは、その下に追加します。
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <input
+                  type="file"
+                  accept=".csv,.xlsx,.xls,.xlsm"
+                  onChange={(event) => {
+                    setImportFile(event.target.files?.[0] ?? null)
+                    setImportSheet('')
+                    setImportSheetNames([])
+                    setExcelDrafts([])
+                    setExcelAnalyzeNote('')
+                  }}
+                  className="rounded-full border-2 border-indigo-500 bg-slate-800 px-4 py-2 text-indigo-100 file:mr-3 file:rounded-full file:border-0 file:bg-indigo-600 file:px-3 file:py-1 file:font-semibold file:text-white hover:border-indigo-400"
+                />
+                {importSheetNames.length > 1 && (
+                  <select
+                    value={importSheet}
+                    onChange={(event) => {
+                      const next = event.target.value
+                      setImportSheet(next)
+                      void handleAnalyzeExcel(next)
+                    }}
+                    className="rounded-xl border border-indigo-500/60 bg-slate-900 px-3 py-2 text-sm text-slate-100"
+                  >
+                    {importSheetNames.map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleAnalyzeExcel(importSheet)}
+                  disabled={isImporting || !importFile}
+                  className="rounded-full border-2 border-indigo-500 bg-gradient-to-r from-indigo-800 to-indigo-700 px-6 py-3 font-bold text-indigo-100 hover:border-indigo-400 shadow-md transition disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isImporting ? '分析中...' : '分析'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyExcelDrafts}
+                  disabled={excelDrafts.length === 0}
+                  className="rounded-full border-2 border-emerald-500 bg-emerald-800 px-6 py-3 font-bold text-emerald-50 disabled:opacity-50"
+                >
+                  既存明細に追加
+                </button>
+              </div>
+              {excelAnalyzeNote && <p className="mt-2 text-sm text-indigo-100">{excelAnalyzeNote}</p>}
+              {excelDrafts.length > 0 && (
+                <div className="mt-3 max-h-80 overflow-auto rounded-xl border border-slate-700">
+                  <table className="min-w-full text-xs text-slate-200">
+                    <thead className="bg-slate-900 text-slate-400">
+                      <tr>
+                        <th className="px-2 py-2 text-left">材料名</th>
+                        <th className="px-2 py-2 text-left">規格</th>
+                        <th className="px-2 py-2 text-right">数量</th>
+                        <th className="px-2 py-2 text-left">商品マスタ</th>
+                        <th className="px-2 py-2 text-right">単価</th>
+                        <th className="px-2 py-2 text-right">材料費</th>
+                        <th className="px-2 py-2 text-right">間接費</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {excelDrafts.map((row, index) => (
+                        <tr key={`${row.material_name}-${index}`} className="border-t border-slate-800">
+                          <td className="px-2 py-2">{row.material_name}</td>
+                          <td className="px-2 py-2">{row.spec}</td>
+                          <td className="px-2 py-2 text-right">{row.quantity}</td>
+                          <td className="px-2 py-2">
+                            <select
+                              value={row.product_code}
+                              onChange={(event) => handleChooseExcelProduct(index, event.target.value)}
+                              className="w-full min-w-52 rounded-lg border border-slate-600 bg-slate-900 px-2 py-1"
+                            >
+                              <option value="">
+                                {row.status === 'unmatched' ? '該当なし' : '候補を選択'}
+                              </option>
+                              {row.candidates.map((candidate) => (
+                                <option key={candidate.product_code} value={candidate.product_code}>
+                                  {candidate.product_code} {candidate.name}
+                                  {candidate.spec ? ` / ${candidate.spec}` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="px-2 py-2 text-right">{row.unit_price > 0 ? row.unit_price.toLocaleString('ja-JP') : ''}</td>
+                          <td className="px-2 py-2 text-right">{row.material_cost > 0 ? row.material_cost.toLocaleString('ja-JP') : ''}</td>
+                          <td className="px-2 py-2 text-right">{row.indirect_cost > 0 ? row.indirect_cost.toLocaleString('ja-JP') : ''}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
             <div className="flex gap-3">
               <button
@@ -5277,20 +5333,6 @@ export default function WorkOrderCostPage() {
                 ? '工費は機種工費に含まれるため 0 です。材料の行だけ追加できます。'
                 : '1行目は工賃固定、2行目以降は部品を追加できます。'}
             </p>
-            {isImporting && (
-              <div className="w-full rounded-xl border border-indigo-500/60 bg-slate-900/70 p-3">
-                <div className="mb-2 flex items-center justify-between text-xs text-indigo-200">
-                  <span>インポート進捗: {importStage}</span>
-                  <span>{importProgress}%</span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-700">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all duration-300"
-                    style={{ width: `${Math.max(5, importProgress)}%` }}
-                  />
-                </div>
-              </div>
-            )}
           </div>
 
           </>
