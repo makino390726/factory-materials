@@ -33,6 +33,7 @@ type ExtractedLine = {
 }
 
 const COST_EXCEL_OPENAI_MODEL = 'gpt-6.2-astra'
+const NAME_HEADERS = ['材料名', '材料', '材質', '品名', '部品名', '名称', '品目']
 const CODE_HEADERS = ['商品コード', '製品コード', '品目コード', '品コード', 'コード', '品番']
 const SPEC_HEADERS = ['規格', '寸法', '仕様', 'サイズ']
 const QTY_HEADERS = ['数量', '員数', '使用量', '必要数', '所要数量', '所要']
