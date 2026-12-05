@@ -4,6 +4,7 @@ import { calcComponentIndirect } from '@/lib/fiscal-cost-method'
 import { fuzzyScoreAgainstQuery, type ProductCostRow } from '@/lib/ec25-material-match'
 import { resolveDrawingAiConfig } from '@/lib/ec25-unfold'
 import { normalizeProductCodeFromExcel } from '@/lib/product-code'
+import { parseExcelRange } from '@/lib/excel-range'
 
 export type ExcelCostCandidate = {
   product_code: string
@@ -67,10 +68,108 @@ export function readWorkbookSheets(buffer: Buffer, filename: string) {
   return workbook
 }
 
-export function sheetGrid(workbook: XLSX.WorkBook, sheetName?: string) {
+function sheetCellText(sheet: XLSX.WorkSheet, row: number, col: number): string {
+  const cell = sheet[XLSX.utils.encode_cell({ r: row, c: col })] as { v?: unknown; w?: unknown } | undefined
+  if (!cell) return ''
+  return cellText(cell.v ?? cell.w ?? '')
+}
+
+const PREVIEW_MAX_ROWS = 200
+const PREVIEW_MAX_COLS = 18
+
+export type CostSheetPreview = {
+  sheet_names: string[]
+  sheet_name: string
+  columns: string[]
+  rows: { row: number; cells: string[] }[]
+  truncated_rows: boolean
+  truncated_cols: boolean
+}
+
+export function previewCostSheet(workbook: XLSX.WorkBook, sheetName?: string): CostSheetPreview {
   const sheetNames = workbook.SheetNames
   const usedSheet = sheetName && sheetNames.includes(sheetName) ? sheetName : sheetNames[0] || ''
   const sheet = usedSheet ? workbook.Sheets[usedSheet] : undefined
+  const empty: CostSheetPreview = {
+    sheet_names: sheetNames,
+    sheet_name: usedSheet,
+    columns: [],
+    rows: [],
+    truncated_rows: false,
+    truncated_cols: false,
+  }
+  if (!sheet?.['!ref']) return empty
+  const decoded = XLSX.utils.decode_range(sheet['!ref'])
+  const scanColEnd = Math.min(decoded.e.c, decoded.s.c + PREVIEW_MAX_COLS - 1)
+  const scanRowEnd = Math.min(decoded.e.r, decoded.s.r + 2999)
+  let firstRow = decoded.s.r
+  while (firstRow <= scanRowEnd) {
+    let found = false
+    for (let colIndex = decoded.s.c; colIndex <= scanColEnd; colIndex += 1) {
+      if (sheetCellText(sheet, firstRow, colIndex)) {
+        found = true
+        break
+      }
+    }
+    if (found) break
+    firstRow += 1
+  }
+  if (firstRow > scanRowEnd) return empty
+  const endRow = Math.min(decoded.e.r, firstRow + PREVIEW_MAX_ROWS - 1)
+  const startCol = decoded.s.c
+  const endCol = Math.min(decoded.e.c, startCol + PREVIEW_MAX_COLS - 1)
+  const columns: string[] = []
+  for (let colIndex = startCol; colIndex <= endCol; colIndex += 1) columns.push(XLSX.utils.encode_col(colIndex))
+  const rows: CostSheetPreview['rows'] = []
+  for (let rowIndex = firstRow; rowIndex <= endRow; rowIndex += 1) {
+    const cells: string[] = []
+    for (let colIndex = startCol; colIndex <= endCol; colIndex += 1) {
+      cells.push(sheetCellText(sheet, rowIndex, colIndex).slice(0, 48))
+    }
+    rows.push({ row: rowIndex + 1, cells })
+  }
+  return {
+    sheet_names: sheetNames,
+    sheet_name: usedSheet,
+    columns,
+    rows,
+    truncated_rows: decoded.e.r > endRow,
+    truncated_cols: decoded.e.c > endCol,
+  }
+}
+
+export function sheetGrid(workbook: XLSX.WorkBook, sheetName?: string, rangeInput?: string) {
+  const sheetNames = workbook.SheetNames
+  const usedSheet = sheetName && sheetNames.includes(sheetName) ? sheetName : sheetNames[0] || ''
+  const sheet = usedSheet ? workbook.Sheets[usedSheet] : undefined
+  const parsed = parseExcelRange(rangeInput || '')
+  if (parsed.error) {
+    return { sheetNames, usedSheet, rows: [] as string[][], tsv: '', rangeLabel: '', error: parsed.error }
+  }
+  if (parsed.range && sheet) {
+    const { startRow, endRow, startCol, endCol, label } = parsed.range
+    const rows: string[][] = []
+    const lines = [
+      ['行', ...Array.from({ length: endCol - startCol + 1 }, (_, index) => XLSX.utils.encode_col(startCol + index))].join('\t'),
+    ]
+    for (let rowIndex = startRow; rowIndex <= endRow; rowIndex += 1) {
+      const cells: string[] = []
+      for (let colIndex = startCol; colIndex <= endCol; colIndex += 1) {
+        cells.push(sheetCellText(sheet, rowIndex, colIndex))
+      }
+      if (!cells.some(Boolean)) continue
+      rows.push(cells)
+      lines.push([String(rowIndex + 1), ...cells].join('\t'))
+    }
+    return {
+      sheetNames,
+      usedSheet,
+      rows,
+      tsv: [`範囲 ${label}`, ...lines].join('\n').slice(0, 14000),
+      rangeLabel: label,
+      error: '',
+    }
+  }
   const matrix = sheet
     ? (XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: true }) as unknown[][])
     : []
@@ -79,7 +178,7 @@ export function sheetGrid(workbook: XLSX.WorkBook, sheetName?: string) {
     .map((row) => (Array.isArray(row) ? row.slice(0, 18).map(cellText) : []))
     .filter((row) => row.some(Boolean))
   const tsv = rows.map((row) => row.join('\t')).join('\n').slice(0, 14000)
-  return { sheetNames, usedSheet, rows, tsv }
+  return { sheetNames, usedSheet, rows, tsv, rangeLabel: '', error: '' }
 }
 
 function heuristicLines(rows: string[][]): ExtractedLine[] {
@@ -224,14 +323,14 @@ async function searchProducts(supabase: SupabaseClient, query: string): Promise<
   const tokens = safeToken(query).split(' ').filter((token) => token.length >= 2).slice(0, 4)
   if (tokens.length === 0) return []
   const filter = tokens
-    .flatMap((token) => [`name.ilike.%${token}%`, `spec.ilike.%${token}%`, `product_code.ilike.%${token}%`])
+    .flatMap((token) => [`name.ilike.%${token}%`, `product_code.ilike.%${token}%`])
     .join(',')
   const { data, error } = await supabase
     .from('products')
-    .select('product_code, name, spec, cost_price')
+    .select('product_code, name, cost_price')
     .or(filter)
     .limit(40)
-  if (error) throw error
+  if (error) throw new Error(error.message)
   return (data || []) as ProductCostRow[]
 }
 
@@ -240,10 +339,10 @@ async function findByCode(supabase: SupabaseClient, code: string): Promise<Produ
   if (!normalized) return null
   const { data, error } = await supabase
     .from('products')
-    .select('product_code, name, spec, cost_price')
+    .select('product_code, name, cost_price')
     .eq('product_code', normalized)
     .maybeSingle()
-  if (error) throw error
+  if (error) throw new Error(error.message)
   return (data as ProductCostRow | null) || null
 }
 
@@ -320,12 +419,14 @@ export async function analyzeCostSheet(
   buffer: Buffer,
   filename: string,
   sheetName: string,
-  fiscalYear: number
+  fiscalYear: number,
+  rangeText = ''
 ) {
   const workbook = readWorkbookSheets(buffer, filename)
-  const grid = sheetGrid(workbook, sheetName)
+  const grid = sheetGrid(workbook, sheetName, rangeText)
+  if (grid.error) throw new Error(grid.error)
   if (!grid.usedSheet) {
-    return { sheet_names: [], sheet_name: '', source: 'columns' as const, note: 'シートがありません', rows: [] }
+    return { sheet_names: [], sheet_name: '', source: 'columns' as const, range: '', note: 'シートがありません', rows: [] }
   }
   let source: 'ai' | 'columns' = 'columns'
   let note = ''
@@ -347,12 +448,14 @@ export async function analyzeCostSheet(
     if (!note && lines.length === 0) note = '材料名と数量の行を読み取れませんでした'
   }
   const rows = await matchExtractedLines(supabase, lines, fiscalYear)
+  const rangeNote = grid.rangeLabel ? `範囲 ${grid.rangeLabel}` : ''
   return {
     sheet_names: grid.sheetNames,
     sheet_name: grid.usedSheet,
     source,
+    range: grid.rangeLabel,
     model: source === 'ai' && cfg.provider === 'openai' ? COST_EXCEL_OPENAI_MODEL : source === 'ai' ? cfg.model : '',
-    note,
+    note: [rangeNote, note].filter(Boolean).join('。'),
     rows,
   }
 }

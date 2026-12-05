@@ -8,6 +8,7 @@ import FiscalYearSelect from '@/app/components/FiscalYearSelect'
 import { formatFiscalYearLabel, getCurrentFiscalYear, parseFiscalYearLabel } from '@/lib/fiscal-year'
 import { calcLaborIndirectFromLabor, laborIndirectRateForFiscalYear } from '@/lib/labor-indirect-rate'
 import { calcComponentIndirect, usesNewCostMethod } from '@/lib/fiscal-cost-method'
+import { columnIndex, parseExcelRange } from '@/lib/excel-range'
 import { isLine900Series, quoteLaborFromStMinutes } from '@/lib/line-part-labor-cost'
 import {
   type BomGroupDefinition,
@@ -399,6 +400,20 @@ export default function WorkOrderCostPage() {
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importSheet, setImportSheet] = useState('')
   const [importSheetNames, setImportSheetNames] = useState<string[]>([])
+  const [importRange, setImportRange] = useState('')
+  const [excelPreview, setExcelPreview] = useState<{
+    columns: string[]
+    rows: { row: number; cells: string[] }[]
+    truncated_rows: boolean
+    truncated_cols: boolean
+  } | null>(null)
+  const [isPreviewing, setIsPreviewing] = useState(false)
+  const previewGridRef = useRef<HTMLDivElement>(null)
+  const previewAnchorRef = useRef<{ row: number; col: number } | null>(null)
+  const previewCurrentRef = useRef<{ row: number; col: number } | null>(null)
+  const excelPreviewRef = useRef(excelPreview)
+  excelPreviewRef.current = excelPreview
+  const excelRangeSelection = useMemo(() => parseExcelRange(importRange).range, [importRange])
   const [isImporting, setIsImporting] = useState(false)
   const [excelAnalyzeNote, setExcelAnalyzeNote] = useState('')
   const [excelDrafts, setExcelDrafts] = useState<
@@ -3434,7 +3449,82 @@ export default function WorkOrderCostPage() {
     alert(`移行完了: 成功 ${successCount} 件 / 失敗 ${failCount} 件`)
   }
 
-  const handleAnalyzeExcel = async (sheet = importSheet) => {
+  const paintPreviewSelection = (anchor: { row: number; col: number }, current: { row: number; col: number }) => {
+    const root = previewGridRef.current
+    if (!root) return
+    const top = Math.min(anchor.row, current.row)
+    const bottom = Math.max(anchor.row, current.row)
+    const left = Math.min(anchor.col, current.col)
+    const right = Math.max(anchor.col, current.col)
+    root.querySelectorAll<HTMLElement>('[data-excel-row]').forEach((cell) => {
+      const row = Number(cell.dataset.excelRow)
+      const col = Number(cell.dataset.excelCol)
+      cell.style.background = row >= top && row <= bottom && col >= left && col <= right ? '#0369a1' : ''
+    })
+  }
+
+  const clearPreviewPaint = () => {
+    previewGridRef.current?.querySelectorAll<HTMLElement>('[data-excel-row]').forEach((cell) => {
+      cell.style.background = ''
+    })
+  }
+
+  const previewCellFromPoint = (x: number, y: number) => {
+    const target = document.elementFromPoint(x, y)
+    const cell = target instanceof Element ? target.closest('[data-excel-row]') : null
+    if (!(cell instanceof HTMLElement)) return null
+    const row = Number(cell.dataset.excelRow)
+    const col = Number(cell.dataset.excelCol)
+    if (!Number.isFinite(row) || !Number.isFinite(col)) return null
+    return { row, col }
+  }
+
+  const previewRangeLabel = (anchor: { row: number; col: number }, current: { row: number; col: number }) => {
+    const columns = excelPreviewRef.current?.columns || []
+    const left = Math.min(anchor.col, current.col)
+    const right = Math.max(anchor.col, current.col)
+    const top = Math.min(anchor.row, current.row)
+    const bottom = Math.max(anchor.row, current.row)
+    if (!columns[left] || !columns[right]) return ''
+    return `${columns[left]}${top}:${columns[right]}${bottom}`
+  }
+
+  const loadExcelPreview = async (file: File, sheet = '') => {
+    setIsPreviewing(true)
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      formData.append('sheet', sheet)
+      formData.append('preview', '1')
+      const res = await fetch('/api/work-order-costs/analyze-excel', { method: 'POST', body: formData })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || '表を表示できませんでした')
+      const names = Array.isArray(data.sheet_names) ? data.sheet_names.map(String) : []
+      setImportSheetNames(names)
+      setImportSheet(String(data.sheet_name || names[0] || ''))
+      setExcelPreview({
+        columns: Array.isArray(data.columns) ? data.columns.map(String) : [],
+        rows: Array.isArray(data.rows)
+          ? data.rows
+              .filter((row: { cells?: unknown }) => row && Array.isArray(row.cells))
+              .map((row: { row?: number; cells: unknown[] }) => ({
+                row: Number(row.row) || 0,
+                cells: row.cells.map((cell) => String(cell ?? '')),
+              }))
+          : [],
+        truncated_rows: Boolean(data.truncated_rows),
+        truncated_cols: Boolean(data.truncated_cols),
+      })
+    } catch (err) {
+      console.error('excel preview error:', err)
+      setExcelPreview(null)
+      setExcelAnalyzeNote(err instanceof Error ? err.message : '表を表示できませんでした')
+    } finally {
+      setIsPreviewing(false)
+    }
+  }
+
+  const handleAnalyzeExcel = async (sheet = importSheet, range = importRange) => {
     if (!importFile) {
       alert('Excelファイルを選択してください')
       return
@@ -3445,6 +3535,7 @@ export default function WorkOrderCostPage() {
       const formData = new FormData()
       formData.append('file', importFile)
       formData.append('sheet', sheet)
+      formData.append('range', range)
       formData.append('fiscal_year', String(fiscalYear))
       const res = await fetch('/api/work-order-costs/analyze-excel', { method: 'POST', body: formData })
       const data = await res.json().catch(() => ({}))
@@ -5200,18 +5291,22 @@ export default function WorkOrderCostPage() {
             <div className="w-full rounded-xl border border-indigo-500/50 bg-indigo-950/30 p-4">
               <p className="text-sm font-semibold text-indigo-100">Excelから原価構成を分析</p>
               <p className="mt-1 text-xs text-slate-400">
-                材料名と数量を読み、商品マスタと照合します。単価はマスタ、材料費と間接費は自動計算です。すでに明細があるときは、その下に追加します。
+                材料名と数量を読み、商品マスタと照合します。単価はマスタ、材料費と間接費は自動計算です。表の上をドラッグすると、Excelと同じように範囲を指定できます。すでに明細があるときは、その下に追加します。
               </p>
               <div className="mt-3 flex flex-wrap items-center gap-3">
                 <input
                   type="file"
                   accept=".csv,.xlsx,.xls,.xlsm"
                   onChange={(event) => {
-                    setImportFile(event.target.files?.[0] ?? null)
+                    const file = event.target.files?.[0] ?? null
+                    setImportFile(file)
                     setImportSheet('')
                     setImportSheetNames([])
+                    setImportRange('')
+                    setExcelPreview(null)
                     setExcelDrafts([])
                     setExcelAnalyzeNote('')
+                    if (file) void loadExcelPreview(file, '')
                   }}
                   className="rounded-full border-2 border-indigo-500 bg-slate-800 px-4 py-2 text-indigo-100 file:mr-3 file:rounded-full file:border-0 file:bg-indigo-600 file:px-3 file:py-1 file:font-semibold file:text-white hover:border-indigo-400"
                 />
@@ -5221,7 +5316,10 @@ export default function WorkOrderCostPage() {
                     onChange={(event) => {
                       const next = event.target.value
                       setImportSheet(next)
-                      void handleAnalyzeExcel(next)
+                      setImportRange('')
+                      setExcelDrafts([])
+                      setExcelAnalyzeNote('')
+                      if (importFile) void loadExcelPreview(importFile, next)
                     }}
                     className="rounded-xl border border-indigo-500/60 bg-slate-900 px-3 py-2 text-sm text-slate-100"
                   >
@@ -5230,9 +5328,15 @@ export default function WorkOrderCostPage() {
                     ))}
                   </select>
                 )}
+                <input
+                  value={importRange}
+                  onChange={(event) => setImportRange(event.target.value)}
+                  placeholder="ドラッグした範囲"
+                  className="w-44 rounded-xl border border-indigo-500/60 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500"
+                />
                 <button
                   type="button"
-                  onClick={() => void handleAnalyzeExcel(importSheet)}
+                  onClick={() => void handleAnalyzeExcel(importSheet, importRange)}
                   disabled={isImporting || !importFile}
                   className="rounded-full border-2 border-indigo-500 bg-gradient-to-r from-indigo-800 to-indigo-700 px-6 py-3 font-bold text-indigo-100 hover:border-indigo-400 shadow-md transition disabled:opacity-60 disabled:cursor-not-allowed"
                 >
@@ -5247,6 +5351,97 @@ export default function WorkOrderCostPage() {
                   既存明細に追加
                 </button>
               </div>
+              {(isPreviewing || excelPreview) && (
+                <div className="mt-3">
+                  {isPreviewing && <p className="text-sm text-indigo-100">表を表示しています...</p>}
+                  {excelPreview && excelPreview.rows.length > 0 && (
+                    <div
+                      ref={previewGridRef}
+                      className="max-h-96 cursor-cell overflow-auto rounded-lg border border-slate-500 bg-slate-950 select-none touch-none"
+                      onPointerDown={(event) => {
+                        if (event.button !== 0) return
+                        const pos = previewCellFromPoint(event.clientX, event.clientY)
+                        if (!pos) return
+                        event.preventDefault()
+                        event.currentTarget.setPointerCapture(event.pointerId)
+                        previewAnchorRef.current = pos
+                        previewCurrentRef.current = pos
+                        paintPreviewSelection(pos, pos)
+                      }}
+                      onPointerMove={(event) => {
+                        const anchor = previewAnchorRef.current
+                        const grid = previewGridRef.current
+                        if (!anchor || !grid) return
+                        const rect = grid.getBoundingClientRect()
+                        if (event.clientY > rect.bottom - 28) grid.scrollTop += 18
+                        if (event.clientY < rect.top + 28) grid.scrollTop -= 18
+                        const pos = previewCellFromPoint(event.clientX, event.clientY)
+                        if (!pos) return
+                        previewCurrentRef.current = pos
+                        paintPreviewSelection(anchor, pos)
+                      }}
+                      onPointerUp={() => {
+                        const anchor = previewAnchorRef.current
+                        const current = previewCurrentRef.current
+                        previewAnchorRef.current = null
+                        previewCurrentRef.current = null
+                        if (!anchor || !current) return
+                        clearPreviewPaint()
+                        const label = previewRangeLabel(anchor, current)
+                        if (label) setImportRange(label)
+                      }}
+                      onPointerCancel={() => {
+                        previewAnchorRef.current = null
+                        previewCurrentRef.current = null
+                        clearPreviewPaint()
+                      }}
+                    >
+                      <table className="border-collapse text-[11px] leading-tight text-slate-100">
+                        <thead>
+                          <tr>
+                            <th className="sticky top-0 left-0 z-30 min-w-10 border border-slate-600 bg-slate-800 px-1 py-1" />
+                            {excelPreview.columns.map((column) => (
+                              <th key={column} className="sticky top-0 z-20 min-w-16 border border-slate-600 bg-slate-800 px-2 py-1 text-center font-semibold text-slate-300">
+                                {column}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {excelPreview.rows.map((row) => (
+                            <tr key={row.row}>
+                              <th className="sticky left-0 z-10 border border-slate-600 bg-slate-800 px-1 py-1 text-center font-semibold text-slate-300">
+                                {row.row}
+                              </th>
+                              {row.cells.map((cell, colIndex) => {
+                                const selected = excelRangeSelection
+                                  ? columnIndex(excelPreview.columns[colIndex] || '') >= excelRangeSelection.startCol
+                                    && columnIndex(excelPreview.columns[colIndex] || '') <= excelRangeSelection.endCol
+                                    && row.row - 1 >= excelRangeSelection.startRow
+                                    && row.row - 1 <= excelRangeSelection.endRow
+                                  : false
+                                return (
+                                  <td
+                                    key={`${row.row}-${excelPreview.columns[colIndex]}`}
+                                    data-excel-row={row.row}
+                                    data-excel-col={colIndex}
+                                    className={`h-6 max-w-40 truncate border px-1.5 py-0.5 ${selected ? 'border-sky-300 bg-sky-700' : 'border-slate-700 bg-slate-900'}`}
+                                  >
+                                    {cell}
+                                  </td>
+                                )
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {excelPreview && (excelPreview.truncated_rows || excelPreview.truncated_cols) && (
+                    <p className="mt-1 text-xs text-slate-400">表示は200行・18列までです。それより先は範囲欄に入力できます。</p>
+                  )}
+                </div>
+              )}
               {excelAnalyzeNote && <p className="mt-2 text-sm text-indigo-100">{excelAnalyzeNote}</p>}
               {excelDrafts.length > 0 && (
                 <div className="mt-3 max-h-80 overflow-auto rounded-xl border border-slate-700">
