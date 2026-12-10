@@ -556,7 +556,12 @@ export default function Home() {
             </Link>
           </div>
         </div>
-        <div className="text-center text-gray-500 text-sm mt-8">
+        <div className="text-center text-gray-500 text-sm mt-8 space-y-2">
+          <p>
+            <Link href="/manual" className="text-cyan-300 underline hover:text-cyan-200">
+              取扱説明書（画面と印刷イメージ）をダウンロード
+            </Link>
+          </p>
           <p>© 2026 Factory Materials Inventory System</p>
         </div>
       </div>
