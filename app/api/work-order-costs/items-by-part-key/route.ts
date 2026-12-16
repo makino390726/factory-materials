@@ -43,6 +43,17 @@ export async function GET(req: Request) {
 
 const LINE_MASTER_TYPE = 'ライン原価'
 
+type StoredCostItem = {
+  id?: string
+  line_no?: number | null
+  material_cost?: number | null
+  labor_cost?: number | null
+  indirect_cost?: number | null
+  master_type?: string | null
+  master_id?: string | null
+  part_key?: string | null
+}
+
 function asNumber(value: unknown) {
   const number = Number(value)
   return Number.isFinite(number) ? number : 0
@@ -101,9 +112,8 @@ export async function PUT(req: Request) {
       return NextResponse.json({ error: 'part_key required' }, { status: 400 })
     }
     const fiscalYear = parseFiscalYearParam(body?.fiscal_year, getCurrentFiscalYear())
-    const nextItems = (Array.isArray(body?.items) ? body.items : [])
-      .filter((row: Record<string, unknown>) => visibleCostRow(row))
-      .map((row: Record<string, unknown>, index: number) => toCostItem(partKey, row, index + 1))
+    const sourceRows: Record<string, unknown>[] = Array.isArray(body?.items) ? body.items : []
+    const nextItems = sourceRows.filter(visibleCostRow).map((row, index) => toCostItem(partKey, row, index + 1))
 
     const bundle = await loadLineCostForPartYear(supabase, partKey, fiscalYear, {
       allowPreviousYearFallback: true,
@@ -119,10 +129,11 @@ export async function PUT(req: Request) {
         .eq('work_order_cost_id', sameYearHeader.id)
         .order('line_no', { ascending: true })
       if (allError) throw allError
-      const kept = (allItems || []).filter((row) => !belongsToPart(row, partKey))
-      const removedIds = (allItems || [])
+      const storedItems = (allItems || []) as StoredCostItem[]
+      const kept = storedItems.filter((row) => !belongsToPart(row, partKey))
+      const removedIds = storedItems
         .filter((row) => belongsToPart(row, partKey) && row.id)
-        .map((row) => row.id as string)
+        .map((row) => String(row.id))
       const maxLine = kept.reduce((max, row) => Math.max(max, Number(row.line_no) || 0), 0)
       const inserted = nextItems.map((row, index) => ({
         ...row,
@@ -140,7 +151,7 @@ export async function PUT(req: Request) {
       const keptMaterial = kept.reduce((sum, row) => sum + asNumber(row.material_cost), 0)
       const keptLabor = kept.reduce((sum, row) => sum + asNumber(row.labor_cost), 0)
       const keptIndirect = kept.reduce((sum, row) => sum + asNumber(row.indirect_cost), 0)
-      const removedIndirect = (allItems || [])
+      const removedIndirect = storedItems
         .filter((row) => belongsToPart(row, partKey))
         .reduce((sum, row) => sum + asNumber(row.indirect_cost), 0)
       const material = Math.round(keptMaterial + nextItems.reduce((sum, row) => sum + row.material_cost, 0))
@@ -197,7 +208,9 @@ export async function PUT(req: Request) {
             .insert(nextItems.map((row) => ({ ...row, work_order_cost_id: existingId })))
           if (insertError) throw insertError
         }
-        const previousIds = (previous || []).map((row) => row.id).filter(Boolean)
+        const previousIds = ((previous || []) as Array<{ id?: string }>)
+          .map((row) => row.id)
+          .filter((id): id is string => Boolean(id))
         if (previousIds.length > 0) {
           await supabase.from('work_order_cost_items').delete().in('id', previousIds)
         }
