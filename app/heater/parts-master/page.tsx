@@ -1,7 +1,9 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
+import { calcComponentIndirect } from '@/lib/fiscal-cost-method';
+import { formatFiscalYearLabel, getCurrentFiscalYear } from '@/lib/fiscal-year';
 
 interface PartsMaster {
   part_key: string;
@@ -20,6 +22,59 @@ interface Product {
   name: string;
 }
 
+interface CostLine {
+  id: string;
+  component_name: string;
+  product_code: string;
+  part_name: string;
+  spec: string;
+  quantity: string;
+  unit_price: string;
+  material_cost: string;
+  labor_cost: string;
+  indirect_cost: string;
+  cost_type: string;
+}
+
+function toCostLine(row: Record<string, unknown>, index: number): CostLine {
+  return {
+    id: String(row.id || `line-${index}`),
+    component_name: String(row.component_name || ''),
+    product_code: String(row.product_code || ''),
+    part_name: String(row.part_name || ''),
+    spec: String(row.spec || ''),
+    quantity: String(row.quantity ?? ''),
+    unit_price: String(row.unit_price ?? ''),
+    material_cost: String(row.material_cost ?? 0),
+    labor_cost: String(row.labor_cost ?? 0),
+    indirect_cost: String(row.indirect_cost ?? 0),
+    cost_type: String(row.cost_type || '加'),
+  };
+}
+
+function lineNumber(value: string) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
+}
+
+function normalizeSearch(value: string) {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[！-～]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+}
+
+function partPayload(formData: PartsMaster, partKey: string) {
+  return {
+    part_key: partKey,
+    part_name: formData.part_name.trim(),
+    product_code: formData.product_code || null,
+    shelf_no: formData.shelf_no || null,
+    spec: formData.spec || null,
+    cost_price: formData.cost_price,
+  };
+}
+
 export default function PartsListPage() {
   const [parts, setParts] = useState<PartsMaster[]>([]);
   const [loading, setLoading] = useState(false);
@@ -27,8 +82,12 @@ export default function PartsListPage() {
   const [isRecalculating, setIsRecalculating] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editingPartKey, setEditingPartKey] = useState<string | null>(null);
-  const [editingRowKey, setEditingRowKey] = useState<string | null>(null);
-  const [editingRowData, setEditingRowData] = useState<PartsMaster | null>(null);
+  const [partQuery, setPartQuery] = useState('');
+  const [costLines, setCostLines] = useState<CostLine[]>([]);
+  const [costLinesLoading, setCostLinesLoading] = useState(false);
+  const [costSourceYear, setCostSourceYear] = useState<number | null>(null);
+  const [costSaving, setCostSaving] = useState(false);
+  const fiscalYear = getCurrentFiscalYear();
   const [formData, setFormData] = useState<PartsMaster>({
     part_key: '',
     product_code: '',
@@ -47,6 +106,40 @@ export default function PartsListPage() {
     fetchParts();
     fetchAllProducts();
   }, []);
+
+  useEffect(() => {
+    if (!editingPartKey) {
+      setCostLines([]);
+      setCostSourceYear(null);
+      return;
+    }
+    let cancelled = false;
+    const partKey = editingPartKey;
+    setCostLinesLoading(true);
+    setError(null);
+    fetch(`/api/work-order-costs/items-by-part-key?part_key=${encodeURIComponent(partKey)}`)
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '原価明細の読込に失敗しました');
+        return data as { items?: Record<string, unknown>[]; source_fiscal_year?: number };
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setCostLines((data.items || []).map(toCostLine));
+        setCostSourceYear(Number(data.source_fiscal_year) || fiscalYear);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setCostLines([]);
+        setError(err instanceof Error ? err.message : '原価明細の読込に失敗しました');
+      })
+      .finally(() => {
+        if (!cancelled) setCostLinesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingPartKey, fiscalYear]);
 
   const fetchAllProducts = async () => {
     try {
@@ -126,12 +219,7 @@ export default function PartsListPage() {
       return;
     }
     try {
-      const payload = {
-        ...formData,
-        product_code: formData.product_code || null,
-        shelf_no: formData.shelf_no || null,
-        spec: formData.spec || null,
-      };
+      const payload = partPayload(formData, formData.part_key.trim());
       const res = await fetch('/api/heater/parts-master', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -142,15 +230,7 @@ export default function PartsListPage() {
         throw new Error(errorData.error || 'Failed to create part');
       }
       await fetchParts();
-      setFormData({
-        part_key: '',
-        product_code: '',
-        shelf_no: '',
-        part_name: '',
-        spec: '',
-        cost_price: 0,
-      });
-      setIsEditing(false);
+      resetForm();
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : 'Unknown error';
       setError(errorMsg);
@@ -158,48 +238,93 @@ export default function PartsListPage() {
     }
   };
 
-  const handleEdit = (part: PartsMaster) => {
+  const resetForm = () => {
+    setFormData({
+      part_key: '',
+      product_code: '',
+      shelf_no: '',
+      part_name: '',
+      spec: '',
+      cost_price: 0,
+    });
+    setPartQuery('');
+    setProductSearchQuery('');
+    setEditingPartKey(null);
+    setIsEditing(false);
+  };
+
+  const loadPartForEdit = (part: PartsMaster) => {
     setEditingPartKey(part.part_key);
     setFormData({
       ...part,
       product_code: part.product_code || '',
       shelf_no: part.shelf_no || '',
       spec: part.spec || '',
+      cost_price: part.cost_price || 0,
     });
     setProductSearchQuery(part.product_code || '');
     setIsEditing(true);
   };
 
-  const handleUpdate = async (e: React.FormEvent) => {
+  const beginNewPart = () => {
+    setEditingPartKey(null);
+    setIsEditing(false);
+    setFormData({
+      part_key: '',
+      product_code: '',
+      shelf_no: '',
+      part_name: '',
+      spec: '',
+      cost_price: 0,
+    });
+    setProductSearchQuery('');
+  };
+
+  const handlePartSelect = (value: string) => {
+    if (value === '__new__') {
+      beginNewPart();
+      return;
+    }
+    const part = parts.find((item) => item.part_key === value);
+    if (part) loadPartForEdit(part);
+  };
+
+  const handleUpdate = async (e: React.FormEvent, partKey = editingPartKey) => {
     e.preventDefault();
-    if (!editingPartKey) return;
+    if (!partKey) return;
+    if (!formData.part_name.trim()) {
+      setError('品名は必須です');
+      return;
+    }
     try {
-      const payload = {
-        ...formData,
-        product_code: formData.product_code || null,
-        shelf_no: formData.shelf_no || null,
-        spec: formData.spec || null,
-      };
+      const payload = partPayload(formData, partKey);
       const res = await fetch('/api/heater/parts-master', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error('Failed to update part');
+      if (!res.ok) {
+        const errorData = await res.json().catch(() => ({}));
+        throw new Error(errorData.error || '部品の更新に失敗しました');
+      }
       await fetchParts();
-      setFormData({
-        part_key: '',
-        product_code: '',
-        shelf_no: '',
-        part_name: '',
-        spec: '',
-        cost_price: 0,
-      });
-      setEditingPartKey(null);
-      setIsEditing(false);
+      resetForm();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown error');
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    const key = formData.part_key.trim();
+    const existing = parts.find((part) => part.part_key === key);
+    if (existing && editingPartKey !== key) {
+      e.preventDefault();
+      loadPartForEdit(existing);
+      setError(null);
+      return;
+    }
+    if (existing) return handleUpdate(e, key);
+    return handleCreate(e);
   };
 
 
@@ -226,6 +351,105 @@ export default function PartsListPage() {
     startIdx,
     startIdx + productsPerPage
   );
+
+  const filteredParts = useMemo(() => {
+    const query = normalizeSearch(partQuery);
+    const matched = query
+      ? parts.filter(
+          (part) =>
+            normalizeSearch(part.part_key).includes(query) ||
+            normalizeSearch(part.part_name || '').includes(query)
+        )
+      : parts;
+    if (editingPartKey && !matched.some((part) => part.part_key === editingPartKey)) {
+      const current = parts.find((part) => part.part_key === editingPartKey);
+      return current ? [current, ...matched] : matched;
+    }
+    return matched;
+  }, [parts, partQuery, editingPartKey]);
+
+  const updateCostLine = (id: string, key: keyof CostLine, value: string) => {
+    setCostLines((prev) =>
+      prev.map((row) => {
+        if (row.id !== id) return row;
+        const updated = { ...row, [key]: value };
+        const material = lineNumber(key === 'material_cost' ? value : updated.material_cost);
+        const labor = lineNumber(key === 'labor_cost' ? value : updated.labor_cost);
+        if (key === 'quantity' || key === 'unit_price') {
+          const quantity = lineNumber(updated.quantity);
+          const unitPrice = lineNumber(updated.unit_price);
+          if (unitPrice > 0) {
+            const nextMaterial = Math.round(quantity * unitPrice);
+            return {
+              ...updated,
+              material_cost: String(nextMaterial),
+              indirect_cost: String(calcComponentIndirect(nextMaterial, labor, updated.cost_type, fiscalYear)),
+            };
+          }
+        }
+        if (key === 'quantity' || key === 'unit_price' || key === 'material_cost' || key === 'labor_cost' || key === 'cost_type') {
+          return {
+            ...updated,
+            indirect_cost: String(calcComponentIndirect(material, labor, updated.cost_type, fiscalYear)),
+          };
+        }
+        return updated;
+      })
+    );
+  };
+
+  const addCostLine = () => {
+    setCostLines((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        component_name: '',
+        product_code: '',
+        part_name: '',
+        spec: '',
+        quantity: '1',
+        unit_price: '',
+        material_cost: '0',
+        labor_cost: '0',
+        indirect_cost: '0',
+        cost_type: '加',
+      },
+    ]);
+  };
+
+  const saveCostLines = async () => {
+    if (!editingPartKey) return;
+    setCostSaving(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/work-order-costs/items-by-part-key', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          part_key: editingPartKey,
+          part_name: formData.part_name,
+          fiscal_year: fiscalYear,
+          items: costLines,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '構成の保存に失敗しました');
+      setCostLines((data.items || []).map(toCostLine));
+      setCostSourceYear(fiscalYear);
+      if (Number.isFinite(Number(data.cost_price))) {
+        setFormData((prev) => ({ ...prev, cost_price: Number(data.cost_price) }));
+      }
+      await fetchParts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '構成の保存に失敗しました');
+    } finally {
+      setCostSaving(false);
+    }
+  };
+
+  const costLineTotal = (row: CostLine) =>
+    lineNumber(row.material_cost) + lineNumber(row.labor_cost) + lineNumber(row.indirect_cost);
+
   const handleDelete = async (partKey: string) => {
     if (!confirm(`部品 ${partKey} を削除しますか？`)) return;
     try {
@@ -233,43 +457,8 @@ export default function PartsListPage() {
         method: 'DELETE',
       });
       if (!res.ok) throw new Error('Failed to delete part');
+      if (editingPartKey === partKey) resetForm();
       await fetchParts();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unknown error');
-    }
-  };
-
-  // インライン編集の開始
-  const handleStartRowEdit = (part: PartsMaster) => {
-    setEditingRowKey(part.part_key);
-    setEditingRowData({ ...part });
-  };
-
-  // インライン編集のキャンセル
-  const handleCancelRowEdit = () => {
-    setEditingRowKey(null);
-    setEditingRowData(null);
-  };
-
-  // インライン編集の保存
-  const handleSaveRowEdit = async () => {
-    if (!editingRowData) return;
-    try {
-      const payload = {
-        ...editingRowData,
-        product_code: editingRowData.product_code || null,
-        shelf_no: editingRowData.shelf_no || null,
-        spec: editingRowData.spec || null,
-      };
-      const res = await fetch('/api/heater/parts-master', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) throw new Error('Failed to update part');
-      await fetchParts();
-      setEditingRowKey(null);
-      setEditingRowData(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown error');
     }
@@ -307,24 +496,54 @@ export default function PartsListPage() {
         )}
 
         {/* フォーム */}
-        <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
-          <h2 className="text-lg font-semibold text-slate-900 mb-4">
-            {isEditing ? '部品を編集' : '新しい部品を追加'}
+        <div id="parts-form" className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
+          <h2 className="text-lg font-semibold text-slate-900 mb-1">
+            {isEditing ? `部品を編集（${editingPartKey}）` : '新しい部品を追加'}
           </h2>
-          <form onSubmit={isEditing ? handleUpdate : handleCreate} className="space-y-4">
+          <p className="text-sm text-slate-500 mb-4">
+            ドロップダウンから既存の部品を選ぶと編集できます。新規登録を選ぶと、新しい部品キーを入力できます。
+          </p>
+          <form onSubmit={handleSubmit} className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
+                <label className="block text-sm font-medium text-slate-700 mb-1" htmlFor="part-key-filter">
                   部品キー *
                 </label>
                 <input
+                  id="part-key-filter"
                   type="text"
-                  value={formData.part_key}
-                  onChange={(e) => setFormData({ ...formData, part_key: e.target.value })}
-                  disabled={isEditing}
-                  placeholder="例: part_001"
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-slate-100"
+                  value={partQuery}
+                  onChange={(e) => setPartQuery(e.target.value)}
+                  placeholder="部品キーまたは品名で絞り込み"
+                  autoComplete="off"
+                  className="mb-2 w-full px-4 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
+                <select
+                  aria-label="部品キー"
+                  value={isEditing && editingPartKey ? editingPartKey : '__new__'}
+                  onChange={(e) => handlePartSelect(e.target.value)}
+                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="__new__">新規登録</option>
+                  {filteredParts.map((part) => (
+                    <option key={part.part_key} value={part.part_key}>
+                      {part.part_key}　{part.part_name}
+                    </option>
+                  ))}
+                </select>
+                {!isEditing && (
+                  <input
+                    type="text"
+                    value={formData.part_key}
+                    onChange={(e) => setFormData({ ...formData, part_key: e.target.value })}
+                    placeholder="新しい部品キー"
+                    autoComplete="off"
+                    className="mt-2 w-full px-4 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                )}
+                {partQuery.trim() && filteredParts.length === 0 && (
+                  <p className="mt-1 text-xs text-slate-500">該当する部品がありません</p>
+                )}
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">
@@ -459,18 +678,7 @@ export default function PartsListPage() {
               {isEditing && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsEditing(false);
-                    setEditingPartKey(null);
-                    setFormData({
-                      part_key: '',
-                      product_code: null,
-                      shelf_no: null,
-                      part_name: '',
-                      spec: null,
-                      cost_price: 0,
-                    });
-                  }}
+                  onClick={resetForm}
                   className="px-6 py-2 bg-slate-300 hover:bg-slate-400 text-slate-900 font-medium rounded-lg transition-colors"
                 >
                   キャンセル
@@ -479,6 +687,98 @@ export default function PartsListPage() {
             </div>
           </form>
         </div>
+
+        {editingPartKey && (
+          <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6 print:hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">原価計算欄（{editingPartKey}）</h2>
+                <p className="text-sm text-slate-500">
+                  {costSourceYear && costSourceYear !== fiscalYear
+                    ? `${formatFiscalYearLabel(costSourceYear)}の構成を表示しています。保存すると${formatFiscalYearLabel(fiscalYear)}として残ります。`
+                    : `${formatFiscalYearLabel(fiscalYear)}の構成部品です。行を直して保存すると、この部品の原価明細が更新されます。`}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={addCostLine}
+                  className="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm font-medium rounded-lg"
+                >
+                  行を追加
+                </button>
+                <button
+                  type="button"
+                  onClick={saveCostLines}
+                  disabled={costSaving || costLinesLoading}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white text-sm font-medium rounded-lg"
+                >
+                  {costSaving ? '保存中...' : '構成を保存'}
+                </button>
+              </div>
+            </div>
+            {costLinesLoading ? (
+              <p className="text-sm text-slate-500">明細を読み込み中...</p>
+            ) : costLines.length === 0 ? (
+              <p className="text-sm text-slate-500">この部品の原価明細はありません。行を追加して構成を登録できます。</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200">
+                    <tr>
+                      {['構成部品名', '商品コード', '部品名', '規格', '数量', '単価', '材料費', '工賃', '間接費', '合計', ''].map((label) => (
+                        <th key={label || 'action'} className="px-2 py-2 text-left font-semibold text-slate-900 whitespace-nowrap">
+                          {label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {costLines.map((row) => (
+                      <tr key={row.id}>
+                        <td className="px-2 py-2">
+                          <input value={row.component_name} onChange={(e) => updateCostLine(row.id, 'component_name', e.target.value)} className="w-36 px-2 py-1 border border-slate-300 rounded" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input value={row.product_code} onChange={(e) => updateCostLine(row.id, 'product_code', e.target.value)} className="w-28 px-2 py-1 border border-slate-300 rounded" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input value={row.part_name} onChange={(e) => updateCostLine(row.id, 'part_name', e.target.value)} className="w-40 px-2 py-1 border border-slate-300 rounded" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input value={row.spec} onChange={(e) => updateCostLine(row.id, 'spec', e.target.value)} className="w-24 px-2 py-1 border border-slate-300 rounded" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input type="number" value={row.quantity} onChange={(e) => updateCostLine(row.id, 'quantity', e.target.value)} className="w-20 px-2 py-1 border border-slate-300 rounded text-right" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input type="number" value={row.unit_price} onChange={(e) => updateCostLine(row.id, 'unit_price', e.target.value)} className="w-24 px-2 py-1 border border-slate-300 rounded text-right" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input type="number" value={row.material_cost} onChange={(e) => updateCostLine(row.id, 'material_cost', e.target.value)} className="w-24 px-2 py-1 border border-slate-300 rounded text-right" />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input type="number" value={row.labor_cost} onChange={(e) => updateCostLine(row.id, 'labor_cost', e.target.value)} className="w-24 px-2 py-1 border border-slate-300 rounded text-right" />
+                        </td>
+                        <td className="px-2 py-2 text-right text-slate-700 whitespace-nowrap">¥{lineNumber(row.indirect_cost).toLocaleString()}</td>
+                        <td className="px-2 py-2 text-right font-medium text-slate-900 whitespace-nowrap">¥{costLineTotal(row).toLocaleString()}</td>
+                        <td className="px-2 py-2">
+                          <button
+                            type="button"
+                            onClick={() => setCostLines((prev) => prev.filter((item) => item.id !== row.id))}
+                            className="px-2 py-1 text-xs text-rose-700 border border-rose-300 rounded hover:bg-rose-50"
+                          >
+                            削除
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* テーブル */}
         <div className="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden">
@@ -524,75 +824,34 @@ export default function PartsListPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {parts.map((part) => (
-                    <tr key={part.part_key} className="hover:bg-slate-50 print:hover:bg-white">
-                      {editingRowKey === part.part_key ? (
-                        // 編集モード
-                        <>
-                          <td className="px-6 py-3 text-slate-900 font-medium text-xs print:px-2 print:py-2">
-                            {part.part_key}
-                          </td>
-                          <td className="px-6 py-3 print:px-2 print:py-2">
-                            <input
-                              type="text"
-                              value={editingRowData?.part_name || ''}
-                              onChange={(e) => setEditingRowData({ ...editingRowData!, part_name: e.target.value })}
-                              className="w-full px-2 py-1 border border-slate-300 rounded text-sm"
-                            />
-                          </td>
-                          <td className="px-6 py-3 text-right print:px-2 print:py-2">
-                            ¥{(part.material_cost_total || 0).toLocaleString()}
-                          </td>
-                          <td className="px-6 py-3 text-right print:px-2 print:py-2">
-                            ¥{(part.indirect_cost_total || 0).toLocaleString()}
-                          </td>
-                          <td className="px-6 py-3 print:px-2 print:py-2">
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={editingRowData?.cost_price || 0}
-                              onChange={(e) => setEditingRowData({ ...editingRowData!, cost_price: parseFloat(e.target.value) || 0 })}
-                              className="w-full px-2 py-1 border border-slate-300 rounded text-sm text-right"
-                            />
-                          </td>
-                          <td className="space-x-2 px-6 py-3 text-right print:hidden">
-                            <button
-                              onClick={handleSaveRowEdit}
-                              className="rounded border border-emerald-400/50 bg-emerald-700 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-emerald-600"
-                            >
-                              保存
-                            </button>
-                            <button
-                              onClick={handleCancelRowEdit}
-                              className="rounded border border-slate-500 bg-slate-700 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-slate-600"
-                            >
-                              キャンセル
-                            </button>
-                          </td>
-                        </>
-                      ) : (
-                        // 通常表示モード
-                        <>
-                          <td className="px-6 py-3 text-xs font-medium text-slate-900 print:px-2 print:py-2">{part.part_key}</td>
-                          <td className="px-6 py-3 text-slate-900 print:px-2 print:py-2">{part.part_name}</td>
-                          <td className="px-6 py-3 text-right text-slate-900 print:px-2 print:py-2">¥{(part.material_cost_total || 0).toLocaleString()}</td>
-                          <td className="px-6 py-3 text-right text-slate-900 print:px-2 print:py-2">¥{(part.indirect_cost_total || 0).toLocaleString()}</td>
-                          <td className="px-6 py-3 text-right font-medium text-slate-900 print:px-2 print:py-2">¥{part.cost_price?.toLocaleString() || 0}</td>
-                          <td className="space-x-2 px-6 py-3 text-right print:hidden">
-                            <button
-                              onClick={() => handleStartRowEdit(part)}
-                              className="rounded border border-cyan-400/50 bg-cyan-700 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-cyan-600"
-                            >
-                              編集
-                            </button>
-                            <button
-                              onClick={() => handleDelete(part.part_key)}
-                              className="rounded border border-rose-400/50 bg-rose-700 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-rose-600"
-                            >
-                              削除
-                            </button>
-                          </td>
-                        </>
-                      )}
+                    <tr
+                      key={part.part_key}
+                      className={`hover:bg-slate-50 print:hover:bg-white ${
+                        editingPartKey === part.part_key ? 'bg-amber-50' : ''
+                      }`}
+                    >
+                      <td className="px-6 py-3 text-xs font-medium text-slate-900 print:px-2 print:py-2">{part.part_key}</td>
+                      <td className="px-6 py-3 text-slate-900 print:px-2 print:py-2">{part.part_name}</td>
+                      <td className="px-6 py-3 text-right text-slate-900 print:px-2 print:py-2">¥{(part.material_cost_total || 0).toLocaleString()}</td>
+                      <td className="px-6 py-3 text-right text-slate-900 print:px-2 print:py-2">¥{(part.indirect_cost_total || 0).toLocaleString()}</td>
+                      <td className="px-6 py-3 text-right font-medium text-slate-900 print:px-2 print:py-2">¥{part.cost_price?.toLocaleString() || 0}</td>
+                      <td className="space-x-2 px-6 py-3 text-right print:hidden">
+                        <button
+                          onClick={() => {
+                            loadPartForEdit(part);
+                            document.getElementById('parts-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }}
+                          className="rounded border border-cyan-400/50 bg-cyan-700 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-cyan-600"
+                        >
+                          編集
+                        </button>
+                        <button
+                          onClick={() => handleDelete(part.part_key)}
+                          className="rounded border border-rose-400/50 bg-rose-700 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-rose-600"
+                        >
+                          削除
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
