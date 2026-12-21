@@ -77,6 +77,7 @@ type ScheduleResult = {
     st_source: string
     st_note: string | null
     unit_st_minutes?: number | null
+    line_progress_minutes?: number | null
     unit_labor_cost?: number | null
     unit_indirect_cost?: number | null
     labor_model?: string | null
@@ -1357,11 +1358,16 @@ export default function ProductionSchedulePage() {
                 />
               </div>
               <div>
-                <p className="text-xs text-slate-300">工数進捗（作業日報）</p>
+                <p className="text-xs text-slate-300">工数進捗（作業日報・ライン作業）</p>
                 <p className="text-lg font-semibold text-white">
                   {Math.round(result.progress_summary.actual_minutes)} /{' '}
                   {Math.round(result.progress_summary.planned_minutes)} 分
                 </p>
+                {result.lots.some((lot) => Number(lot.line_progress_minutes || 0) > 0) ? (
+                  <p className="mt-1 text-[10px] text-emerald-200">
+                    9/1以降のライン作業を含んでいます
+                  </p>
+                ) : null}
                 <ProgressBar
                   pctValue={result.progress_summary.minutes_progress_pct}
                   label="工数"
@@ -1502,6 +1508,11 @@ export default function ProductionSchedulePage() {
                           {Math.round(lot.progress.planned_minutes)} 分
                         </div>
                         <ProgressBar pctValue={lot.progress.minutes_progress_pct} label="工数" />
+                        {Number(lot.line_progress_minutes || 0) > 0 ? (
+                          <p className="mt-1 text-[10px] text-emerald-200">
+                            ライン作業 {Math.round(Number(lot.line_progress_minutes))}分を含む
+                          </p>
+                        ) : null}
                       </td>
                     </tr>
                     </Fragment>

@@ -5,6 +5,11 @@ import {
   type SavedModelRealtimeCost,
 } from '@/lib/heater-model-realtime-cost'
 import { quoteLaborFromStMinutes } from '@/lib/line-part-labor-cost'
+import {
+  fiscalYearLineWorkLabel,
+  loadLineWorkMinutesPerUnit,
+  scheduleModelKey,
+} from '@/lib/schedule-line-progress'
 import { canonicalScheduleModel, scheduleModelLookupCodes } from '@/lib/schedule-model-alias'
 import {
   aggregateTargetWorkGroupMinutesByDateInRange,
@@ -76,6 +81,8 @@ export type ScheduleLotResult = {
   st_note: string | null
   /** 工費の根拠にした1台あたりST（分） */
   unit_st_minutes: number | null
+  /** 9/1以降のライン作業として工数進捗に含めた分数（ロット合計） */
+  line_progress_minutes?: number
   /** 1台あたり工費 */
   unit_labor_cost: number | null
   /** 1台あたり工費間接費 */
@@ -239,6 +246,24 @@ async function attachScheduleProgress(
     }
   }
 
+  let lineMinutesPerUnit = new Map<string, number>()
+  const progressWarnings = [...result.warnings]
+  try {
+    lineMinutesPerUnit = await loadLineWorkMinutesPerUnit(
+      supabase,
+      result.fiscal_year,
+      result.lots
+    )
+  } catch (error) {
+    progressWarnings.push(
+      `ライン作業の工数進捗を集計できませんでした: ${error instanceof Error ? error.message : 'unknown'}`
+    )
+  }
+  if (lineMinutesPerUnit.size > 0) {
+    const lineProgressNote = `${fiscalYearLineWorkLabel(result.fiscal_year)}を、部品を使う機種の工数進捗に含めています`
+    if (!progressWarnings.includes(lineProgressNote)) progressWarnings.push(lineProgressNote)
+  }
+
   const lotByKey = new Map(result.lots.map((lot) => [lot.key, lot]))
   const workGroupMaster = await fetchWorkGroupOrder(supabase)
   const nameByCode = new Map(workGroupMaster.map((g) => [g.work_group_code, g.work_group_name]))
@@ -344,7 +369,16 @@ async function attachScheduleProgress(
     })
 
     const plannedMinutes = workGroupsForLot.reduce((sum, g) => sum + g.total_minutes, 0)
-    const actualMinutes = workGroupsForLot.reduce((sum, g) => sum + g.actual_minutes, 0)
+    const reportedMinutes = workGroupsForLot.reduce((sum, g) => sum + g.actual_minutes, 0)
+    const perUnitLine = lineMinutesPerUnit.get(scheduleModelKey(lot.model)) || 0
+    const lineMinutes =
+      perUnitLine > 0 && lot.quantity > 0
+        ? Math.round(perUnitLine * lot.quantity * 10) / 10
+        : 0
+    const actualMinutes =
+      plannedMinutes > 0
+        ? Math.min(plannedMinutes, reportedMinutes + lineMinutes)
+        : reportedMinutes + lineMinutes
     const spec = normalizeSpecKey(lot.notes)
     const completedQty =
       completedByTargetSpec.get(`${targetKey}::${spec}`) ??
@@ -352,6 +386,7 @@ async function attachScheduleProgress(
 
     return withLotLeadTimes({
       ...lot,
+      line_progress_minutes: lineMinutes,
       work_groups: workGroupsForLot,
       progress: {
         planned_qty: lot.quantity,
@@ -371,6 +406,7 @@ async function attachScheduleProgress(
 
   return {
     ...result,
+    warnings: progressWarnings,
     lots,
     calendar: {
       dates,
