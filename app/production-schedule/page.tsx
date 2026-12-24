@@ -9,6 +9,7 @@ import {
   inferProductCategory,
 } from '@/lib/product-category'
 import { canonicalScheduleModel, scheduleModelLookupCodes } from '@/lib/schedule-model-alias'
+import ScheduleLotCalendar from './ScheduleLotCalendar'
 
 type Plan = {
   id: string
@@ -261,43 +262,6 @@ function formatLeadBreakdown(
     .map((g) => `${g.work_group_name} ${g.days}日(${formatShortDate(g.start_date)}〜${formatShortDate(g.end_date)})`)
     .join(' → ')
 }
-
-function formatMonthLabel(iso: string) {
-  const m = iso.match(/^(\d{4})-(\d{2})/)
-  if (!m) return iso
-  return `${m[1]}年${Number(m[2])}月`
-}
-
-/** 印刷用: カレンダー日付を月ごとに分割 */
-function groupDatesByMonth(dates: string[]): Array<{ monthKey: string; label: string; dates: string[] }> {
-  const groups: Array<{ monthKey: string; label: string; dates: string[] }> = []
-  for (const date of dates) {
-    const monthKey = date.slice(0, 7) // YYYY-MM
-    const last = groups[groups.length - 1]
-    if (last && last.monthKey === monthKey) {
-      last.dates.push(date)
-    } else {
-      groups.push({
-        monthKey,
-        label: formatMonthLabel(date),
-        dates: [date],
-      })
-    }
-  }
-  return groups
-}
-
-/** 印刷用: 月ブロックを N か月ずつ1ページにまとめる */
-function chunkMonthsForPrint<T>(months: T[], perPage: number): T[][] {
-  if (months.length === 0) return []
-  const pages: T[][] = []
-  for (let i = 0; i < months.length; i += perPage) {
-    pages.push(months.slice(i, i + perPage))
-  }
-  return pages
-}
-
-const PRINT_MONTHS_PER_PAGE = 2
 
 function ProgressBar({
   pctValue,
@@ -703,15 +667,6 @@ export default function ProductionSchedulePage() {
     }
   }
 
-  const cellMap = useMemo(() => {
-    const map = new Map<string, ScheduleResult['calendar']['cells'][number]>()
-    if (!result) return map
-    for (const cell of result.calendar.cells) {
-      map.set(`${cell.work_group_code}__${cell.date}`, cell)
-    }
-    return map
-  }, [result])
-
   const selectedPlanName = useMemo(() => {
     const plan = plans.find((p) => p.id === planId)
     return plan?.plan_name || plan?.id || null
@@ -724,133 +679,8 @@ export default function ProductionSchedulePage() {
     return { start: starts[0], end: ends[ends.length - 1] }
   }, [result])
 
-  const printMonthPages = useMemo(
-    () =>
-      chunkMonthsForPrint(
-        groupDatesByMonth(result?.calendar.dates || []),
-        PRINT_MONTHS_PER_PAGE
-      ),
-    [result]
-  )
-
   const handlePrint = () => {
     window.print()
-  }
-
-  const renderCalendarTable = (
-    dates: string[],
-    keyPrefix: string,
-    options?: { compactDayHeader?: boolean }
-  ) => {
-    if (!result || dates.length === 0) return null
-    const compact = Boolean(options?.compactDayHeader)
-    return (
-      <table className="min-w-full border-collapse text-xs text-white">
-        <thead>
-          <tr>
-            <th className="sticky left-0 z-10 bg-slate-900 px-2 py-1 text-left text-white">
-              作業班
-            </th>
-            {dates.map((date) => (
-              <th
-                key={`${keyPrefix}-h-${date}`}
-                className="min-w-[2.2rem] px-1 py-1 text-center text-slate-200"
-                title={date}
-              >
-                {compact ? Number(date.slice(8, 10)) : formatShortDate(date)}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {result.calendar.work_groups.map((group) => (
-            <Fragment key={`${keyPrefix}-${group.work_group_code}`}>
-              <tr className="border-t border-slate-700">
-                <td className="sticky left-0 z-10 whitespace-nowrap bg-slate-900 px-2 py-1 font-medium text-white">
-                  <div>{group.work_group_name}</div>
-                  <div className="text-[10px] font-normal text-sky-300">計画</div>
-                </td>
-                {dates.map((date) => {
-                  const cell = cellMap.get(`${group.work_group_code}__${date}`)
-                  const hasPlan = Boolean(cell?.has_plan)
-                  const color =
-                    LOT_COLOR_HEX[(cell?.color_index ?? 0) % LOT_COLOR_HEX.length]
-                  return (
-                    <td
-                      key={`${keyPrefix}-${group.work_group_code}-plan-${date}`}
-                      className="px-0.5 py-0.5"
-                    >
-                      {hasPlan && cell ? (
-                        <div
-                          title={`${masterModelName(cell.model || '', modelNames)}（順序${cell.sequence ?? '—'}）計画 ${cell.planned_minutes_per_day}分`}
-                          className={`ps-bar h-5 rounded-sm ${LOT_COLORS[cell.color_index % LOT_COLORS.length]}`}
-                          style={
-                            {
-                              ['--ps-bg']: color,
-                              backgroundColor: color,
-                            } as CSSProperties
-                          }
-                        />
-                      ) : (
-                        <div className="ps-empty h-5 rounded-sm bg-slate-800/60" />
-                      )}
-                    </td>
-                  )
-                })}
-              </tr>
-              <tr className="border-b border-slate-800">
-                <td className="sticky left-0 z-10 whitespace-nowrap bg-slate-900 px-2 py-1 font-medium text-white">
-                  <div className="text-[10px] font-normal text-emerald-300">実績</div>
-                </td>
-                {dates.map((date) => {
-                  const cell = cellMap.get(`${group.work_group_code}__${date}`)
-                  const hasActual = Boolean(cell?.has_actual)
-                  const planned = cell?.planned_minutes_per_day || 0
-                  const actual = cell?.actual_minutes || 0
-                  const fillPct =
-                    planned > 0
-                      ? Math.min(100, (actual / planned) * 100)
-                      : hasActual
-                        ? 100
-                        : 0
-                  const fillColor = cell?.has_plan ? '#10b981' : '#f97316'
-                  return (
-                    <td
-                      key={`${keyPrefix}-${group.work_group_code}-actual-${date}`}
-                      className="px-0.5 py-0.5"
-                    >
-                      {hasActual && cell ? (
-                        <div
-                          title={
-                            cell.has_plan
-                              ? `${masterModelName(cell.model || '', modelNames)} 実績 ${actual}分 / 計画 ${planned}分`
-                              : `計画外実績 ${actual}分`
-                          }
-                          className="ps-bar-track relative h-5 overflow-hidden rounded-sm bg-slate-800"
-                        >
-                          <div
-                            className="ps-bar-fill absolute inset-y-0 left-0"
-                            style={
-                              {
-                                width: `${fillPct}%`,
-                                ['--ps-bg']: fillColor,
-                                backgroundColor: fillColor,
-                              } as CSSProperties
-                            }
-                          />
-                        </div>
-                      ) : (
-                        <div className="ps-empty h-5 rounded-sm bg-slate-800/60" />
-                      )}
-                    </td>
-                  )
-                })}
-              </tr>
-            </Fragment>
-          ))}
-        </tbody>
-      </table>
-    )
   }
 
   return (
@@ -909,11 +739,20 @@ export default function ProductionSchedulePage() {
             background-color: var(--ps-bg) !important;
           }
           .schedule-print-root .ps-bar {
-            display: block !important;
-            height: 0.55rem !important;
+            display: flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            height: 0.7rem !important;
             border: 1px solid #555 !important;
             border-radius: 1px !important;
             background-color: var(--ps-bg) !important;
+          }
+          .schedule-print-root .ps-bar-label {
+            display: block !important;
+            color: #111 !important;
+            font-size: 6pt !important;
+            font-weight: 700 !important;
+            line-height: 1 !important;
           }
           .schedule-print-root .ps-bar-track {
             display: block !important;
@@ -995,14 +834,61 @@ export default function ProductionSchedulePage() {
           .schedule-print-calendar-chunk .ps-bar,
           .schedule-print-calendar-chunk .ps-bar-track,
           .schedule-print-calendar-chunk .ps-empty {
-            height: 0.26rem !important;
-            min-height: 0.26rem !important;
+            height: 0.72rem !important;
+            min-height: 0.72rem !important;
+            min-width: 0 !important;
             border-radius: 0 !important;
+          }
+          .schedule-print-lot-calendar {
+            margin-bottom: 6px !important;
+          }
+          .schedule-print-lot-calendar table {
+            table-layout: fixed !important;
+            width: 100% !important;
+            font-size: 6.5pt !important;
+          }
+          .schedule-print-lot-calendar th,
+          .schedule-print-lot-calendar td {
+            border: 1px solid #666 !important;
+            padding: 1px 2px !important;
+          }
+          .schedule-print-lot-calendar th:first-child,
+          .schedule-print-lot-calendar td:first-child {
+            width: 5.6rem !important;
+            white-space: normal !important;
+          }
+          .schedule-print-lot-calendar .ps-bar,
+          .schedule-print-lot-calendar .ps-empty {
+            height: 0.72rem !important;
+            min-height: 0.72rem !important;
           }
           .schedule-print-month-title {
             font-size: 9pt !important;
             font-weight: 700 !important;
             margin: 0 0 2px 0 !important;
+          }
+          .schedule-print-root .schedule-lot-gantt,
+          .schedule-print-root .schedule-lot-gantt * {
+            color: #0f172a !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          .schedule-print-root .schedule-lot-gantt .bg-white { background: #fff !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-slate-50 { background: #f8fafc !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-slate-100 { background: #f1f5f9 !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-sky-50 { background: #f0f9ff !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-sky-200 { background: #bae6fd !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-amber-50 { background: #fffbeb !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-amber-300 { background: #fcd34d !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-emerald-100 { background: #d1fae5 !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-emerald-300 { background: #6ee7b7 !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-rose-50 { background: #fff1f2 !important; }
+          .schedule-print-root .schedule-lot-gantt .bg-rose-600 { background: #e11d48 !important; color: #fff !important; }
+          .schedule-print-root .schedule-lot-gantt .schedule-lot-span { background-color: var(--lot-bg) !important; }
+          .schedule-print-lot-gantt {
+            break-inside: avoid;
+            page-break-inside: avoid;
+            margin-bottom: 8px !important;
           }
         }
         .schedule-print-only {
@@ -1537,75 +1423,29 @@ export default function ProductionSchedulePage() {
             <div className="overflow-x-auto rounded-2xl border border-slate-700 bg-slate-900/80 p-5 shadow-xl schedule-print-section schedule-print-calendar">
               <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
                 <div>
-                  <h2 className="text-lg font-semibold text-white">作業班カレンダー（計画＋実績）</h2>
+                  <h2 className="text-lg font-semibold text-white">カレンダー</h2>
                   <p className="mt-1 text-xs text-slate-300 no-print">
-                    各班は上段が計画、下段が日報実績。計画のない日の実績も下段に表示します。
+                    制作指図書と同じ日付の並びです。全ロットと全期間を表示し、着手から完了まではロット別リードタイムと同じ色で塗ります。横スクロールは上下にあります。
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-300 no-print">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="h-3 w-5 rounded-sm bg-sky-500" />
-                      計画
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="h-3 w-5 rounded-sm bg-emerald-500" />
-                      実績（計画あり）
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="h-3 w-5 rounded-sm bg-orange-500" />
-                      実績（計画なし）
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handlePrint}
-                    className="rounded-lg border border-slate-500 bg-slate-800 px-3 py-1.5 text-xs text-white hover:bg-slate-700 no-print"
-                  >
-                    カレンダー印刷
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={handlePrint}
+                  className="rounded-lg border border-slate-500 bg-slate-800 px-3 py-1.5 text-xs text-white hover:bg-slate-700 no-print"
+                >
+                  カレンダー印刷
+                </button>
               </div>
-              {result.calendar.dates.length === 0 ? (
-                <p className="text-sm text-slate-300">表示する占有日がありません</p>
+              {result.lots.length === 0 ? (
+                <p className="text-sm text-slate-300">表示するロットがありません</p>
               ) : (
-                <>
-                  {/* 画面: 横スクロールの全体表 */}
-                  <div className="overflow-x-auto no-print">
-                    {renderCalendarTable(result.calendar.dates, 'screen')}
-                  </div>
-                  {/* 印刷: 日付を分割して折り返し表示 */}
-                  <div className="schedule-print-only space-y-3">
-                    <p className="text-xs mb-2">
-                      {PRINT_MONTHS_PER_PAGE}か月ずつページ分割して印刷（全{' '}
-                      {printMonthPages.reduce((n, p) => n + p.length, 0)} か月 /{' '}
-                      {printMonthPages.length} ページ）
-                    </p>
-                    {printMonthPages.map((pageMonths, pageIndex) => (
-                      <div
-                        key={`print-page-${pageIndex}`}
-                        className="schedule-print-calendar-page"
-                      >
-                        {pageMonths.map((chunk) => (
-                          <div
-                            key={`print-month-${chunk.monthKey}`}
-                            className="schedule-print-calendar-chunk"
-                          >
-                            <p className="schedule-print-month-title">
-                              {chunk.label}（{chunk.dates.length}日）
-                              {printMonthPages.length > 1
-                                ? `  ${pageIndex + 1}/${printMonthPages.length}`
-                                : ''}
-                            </p>
-                            {renderCalendarTable(chunk.dates, `print-${chunk.monthKey}`, {
-                              compactDayHeader: true,
-                            })}
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </>
+                <ScheduleLotCalendar
+                  key={scheduleSpan?.start || result.start_date}
+                  lots={result.lots}
+                  cells={result.calendar.cells}
+                  modelLabel={(model) => masterModelName(model, modelNames)}
+                  rangeStart={scheduleSpan?.start || result.start_date}
+                />
               )}
             </div>
           </div>
