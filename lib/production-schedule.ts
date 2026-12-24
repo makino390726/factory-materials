@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { getCurrentFiscalYear } from '@/lib/fiscal-year'
+import { getCurrentFiscalYear, getFiscalYearDateRange } from '@/lib/fiscal-year'
 import {
   getSavedModelRealtimeCost,
   type SavedModelRealtimeCost,
@@ -29,6 +29,8 @@ import {
 } from '@/lib/process-management'
 
 export const DEFAULT_MINUTES_PER_DAY = 480
+/** 会計年度内に終えるため、平日の稼働を延ばせる上限（分） */
+export const MAX_WEEKDAY_OVERTIME_MINUTES = 180
 
 export type ScheduleLotInput = {
   key: string
@@ -133,6 +135,14 @@ export type ProductionScheduleResult = {
     actual_minutes: number
     qty_progress_pct: number | null
     minutes_progress_pct: number | null
+  }
+  overtime?: {
+    fiscal_year_end: string
+    weekday_extra_minutes: number
+    sunday_dates: string[]
+    finish_date: string
+    within_fiscal_year: boolean
+    note: string
   }
   warnings: string[]
 }
@@ -495,6 +505,270 @@ export function collectWorkingDates(startDate: string, workingDays: number): str
     current = shiftWorkingDate(current, 1)
   }
   return dates
+}
+
+function dayOfWeek(dateStr: string) {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  return new Date(y, m - 1, d).getDay()
+}
+
+function capacityMinutesOnDate(
+  dateStr: string,
+  baseMinutes: number,
+  weekdayExtra: number,
+  sundayDates: Set<string>
+) {
+  const dow = dayOfWeek(dateStr)
+  if (dow === 6) return 0
+  if (dow === 0) return sundayDates.has(dateStr) ? baseMinutes : 0
+  return baseMinutes + weekdayExtra
+}
+
+function nextCapacityDate(
+  dateStr: string,
+  baseMinutes: number,
+  weekdayExtra: number,
+  sundayDates: Set<string>
+) {
+  let current = dateStr
+  for (let step = 0; step < 4000; step++) {
+    if (capacityMinutesOnDate(current, baseMinutes, weekdayExtra, sundayDates) > 0) return current
+    current = shiftCalendarDate(current, 1)
+  }
+  return current
+}
+
+function listSundaysInclusive(startDate: string, endDate: string) {
+  const dates: string[] = []
+  let current = startDate
+  while (current <= endDate) {
+    if (dayOfWeek(current) === 0) dates.push(current)
+    current = shiftCalendarDate(current, 1)
+  }
+  return dates
+}
+
+type PlacedSchedule = {
+  lots: ScheduleLotResult[]
+  calendar: ProductionScheduleResult['calendar']
+  finish_date: string
+}
+
+function placeScheduleLots(
+  sourceLots: ScheduleLotResult[],
+  startDate: string,
+  baseMinutes: number,
+  weekdayExtra: number,
+  sundayList: string[]
+): PlacedSchedule {
+  const sundayDates = new Set(sundayList)
+  const groupAvailable = new Map<string, string>()
+  const occupancy: ScheduleOccupancyCell[] = []
+  const usedGroups = new Map<string, string>()
+  const lots: ScheduleLotResult[] = []
+  let scheduleStart = nextCapacityDate(startDate, baseMinutes, weekdayExtra, sundayDates)
+
+  sourceLots.forEach((lot, lotIndex) => {
+    const workGroups: ScheduleWorkGroupPlan[] = []
+    let lotReady = scheduleStart
+    for (const group of lot.work_groups) {
+      let remaining = Math.max(0, Number(group.total_minutes) || 0)
+      if (remaining <= 0) continue
+      const groupFree = groupAvailable.get(group.work_group_code) || scheduleStart
+      let current = nextCapacityDate(
+        lotReady >= groupFree ? lotReady : groupFree,
+        baseMinutes,
+        weekdayExtra,
+        sundayDates
+      )
+      const dates: string[] = []
+      let guard = 0
+      while (remaining > 0 && guard < 4000) {
+        guard += 1
+        const capacity = capacityMinutesOnDate(current, baseMinutes, weekdayExtra, sundayDates)
+        if (capacity > 0) {
+          const used = Math.min(capacity, remaining)
+          dates.push(current)
+          occupancy.push({
+            date: current,
+            work_group_code: group.work_group_code,
+            work_group_name: group.work_group_name,
+            lot_key: lot.key,
+            model: lot.model,
+            sequence: lot.sequence,
+            color_index: lotIndex % 8,
+            planned_minutes_per_day: Math.round(used * 10) / 10,
+            actual_minutes: 0,
+            has_plan: true,
+            has_actual: false,
+          })
+          remaining -= used
+        }
+        if (remaining > 0) current = shiftCalendarDate(current, 1)
+      }
+      if (dates.length === 0) continue
+      const start = dates[0]
+      const end = dates[dates.length - 1]
+      workGroups.push({
+        ...group,
+        days: dates.length,
+        start_date: start,
+        end_date: end,
+        dates,
+        actual_minutes: 0,
+        progress_pct: null,
+      })
+      usedGroups.set(group.work_group_code, group.work_group_name)
+      const nextDay = nextCapacityDate(
+        shiftCalendarDate(end, 1),
+        baseMinutes,
+        weekdayExtra,
+        sundayDates
+      )
+      groupAvailable.set(group.work_group_code, nextDay)
+      lotReady = nextDay
+    }
+    if (workGroups.length === 0) return
+    const lotStart = workGroups[0].start_date
+    const lotEnd = workGroups[workGroups.length - 1].end_date
+    let workingDays = 0
+    let cursor = lotStart
+    while (cursor <= lotEnd) {
+      if (capacityMinutesOnDate(cursor, baseMinutes, weekdayExtra, sundayDates) > 0) workingDays += 1
+      cursor = shiftCalendarDate(cursor, 1)
+    }
+    lots.push({
+      ...lot,
+      start_date: lotStart,
+      end_date: lotEnd,
+      total_days: workGroups.reduce((sum, group) => sum + group.days, 0),
+      lead_time_working_days: workingDays,
+      lead_time_calendar_days: countCalendarDaysInclusive(lotStart, lotEnd),
+      work_groups: workGroups,
+    })
+  })
+
+  const dates = Array.from(new Set(occupancy.map((cell) => cell.date))).sort()
+  const workGroups = Array.from(usedGroups.entries()).map(([work_group_code, work_group_name]) => ({
+    work_group_code,
+    work_group_name,
+  }))
+  const finish = lots.map((lot) => lot.end_date).sort().at(-1) || scheduleStart
+  return {
+    lots,
+    calendar: { dates, work_groups: workGroups, cells: occupancy },
+    finish_date: finish,
+  }
+}
+
+function overtimeNote(
+  fiscalYearStart: string,
+  fiscalYearEnd: string,
+  weekdayExtra: number,
+  sundayDates: string[],
+  finishDate: string,
+  withinFiscalYear: boolean,
+  baseMinutes: number
+) {
+  const parts = [
+    `会計年度内完遂: ${fiscalYearStart}〜${fiscalYearEnd}`,
+    weekdayExtra > 0
+      ? `平日を1日あたり${weekdayExtra}分延長（1日${baseMinutes + weekdayExtra}分）`
+      : `平日は1日${baseMinutes}分`,
+  ]
+  if (sundayDates.length > 0) {
+    parts.push(`平日延長だけでは足りないため、最後の手段として日曜出勤${sundayDates.length}日（1日${baseMinutes}分）`)
+  } else {
+    parts.push('日曜出勤は使っていません')
+  }
+  parts.push(
+    withinFiscalYear
+      ? `完了予定 ${finishDate}`
+      : `完了予定 ${finishDate}。平日を最大延長し、年度末までの日曜出勤を使っても年度内には終わりません`
+  )
+  return parts.join('。')
+}
+
+/** 年度末までに終わるよう、まず平日を最大180分延長し、それでも足りないときだけ日曜出勤を使う */
+export function applyFiscalYearOvertime(result: ProductionScheduleResult): ProductionScheduleResult {
+  if (result.lots.length === 0) return result
+  const fiscalRange = getFiscalYearDateRange(result.fiscal_year)
+  const fiscalYearStart = fiscalRange.start
+  const fiscalYearEnd = fiscalRange.end
+  const baseMinutes = result.minutes_per_day > 0 ? result.minutes_per_day : DEFAULT_MINUTES_PER_DAY
+  const startDate = result.start_date
+  const sundayWindowStart = startDate > fiscalYearStart ? startDate : fiscalYearStart
+  const sourceLots = result.lots
+
+  const simulate = (weekdayExtra: number, sundayDates: string[]) =>
+    placeScheduleLots(sourceLots, startDate, baseMinutes, weekdayExtra, sundayDates)
+
+  let weekdayExtra = 0
+  let sundayDates: string[] = []
+  let placed = simulate(0, [])
+
+  if (placed.finish_date > fiscalYearEnd) {
+    for (let extra = 1; extra <= MAX_WEEKDAY_OVERTIME_MINUTES; extra++) {
+      const candidate = simulate(extra, [])
+      weekdayExtra = extra
+      placed = candidate
+      if (candidate.finish_date <= fiscalYearEnd) break
+    }
+  }
+
+  if (placed.finish_date > fiscalYearEnd) {
+    weekdayExtra = MAX_WEEKDAY_OVERTIME_MINUTES
+    const candidates = listSundaysInclusive(sundayWindowStart, fiscalYearEnd)
+    for (const sunday of candidates) {
+      sundayDates = [...sundayDates, sunday]
+      placed = simulate(weekdayExtra, sundayDates)
+      if (placed.finish_date <= fiscalYearEnd) break
+    }
+  }
+
+  // 年度末までの日曜を使っても終わらない場合も、年度後の日曜は出勤日にしない
+  if (placed.finish_date > fiscalYearEnd) {
+    weekdayExtra = MAX_WEEKDAY_OVERTIME_MINUTES
+    sundayDates = listSundaysInclusive(sundayWindowStart, fiscalYearEnd)
+    placed = simulate(weekdayExtra, sundayDates)
+  }
+
+  const withinFiscalYear = placed.finish_date <= fiscalYearEnd
+  const note = overtimeNote(
+    fiscalYearStart,
+    fiscalYearEnd,
+    weekdayExtra,
+    sundayDates,
+    placed.finish_date,
+    withinFiscalYear,
+    baseMinutes
+  )
+  const warnings = [
+    ...(result.warnings || []).filter((warning) => !warning.startsWith('会計年度内完遂:')),
+    note,
+  ]
+
+  return {
+    ...result,
+    lots: placed.lots.map((lot) => {
+      const previous = sourceLots.find((item) => item.key === lot.key)
+      return previous ? { ...lot, progress: previous.progress, line_progress_minutes: previous.line_progress_minutes } : lot
+    }),
+    calendar: {
+      dates: placed.calendar.dates,
+      work_groups: result.calendar.work_groups.length > 0 ? result.calendar.work_groups : placed.calendar.work_groups,
+      cells: placed.calendar.cells,
+    },
+    overtime: {
+      fiscal_year_end: fiscalYearEnd,
+      weekday_extra_minutes: weekdayExtra,
+      sunday_dates: sundayDates,
+      finish_date: placed.finish_date,
+      within_fiscal_year: withinFiscalYear,
+      note,
+    },
+    warnings,
+  }
 }
 
 function ceilDays(totalMinutes: number, minutesPerDay: number) {
@@ -1349,13 +1623,15 @@ export async function buildProductionSchedule(
     warnings,
   }
 
+  const withOvertime = applyFiscalYearOvertime(base)
+
   try {
-    return await attachScheduleProgress(supabase, base)
+    return await attachScheduleProgress(supabase, withOvertime)
   } catch (error) {
     warnings.push(
       `実績進捗の取得に失敗: ${error instanceof Error ? error.message : 'unknown'}`
     )
-    return { ...base, warnings }
+    return { ...withOvertime, warnings: [...withOvertime.warnings, `実績進捗の取得に失敗: ${error instanceof Error ? error.message : 'unknown'}`] }
   }
 }
 
@@ -1521,6 +1797,8 @@ export async function loadSavedProductionSchedule(
   if (!result || typeof result !== 'object') {
     throw new Error('保存スケジュールの結果データが不正です')
   }
+
+  result = applyFiscalYearOvertime(result)
 
   if (options?.refreshProgress !== false) {
     try {

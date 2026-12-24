@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react'
-import { getCurrentFiscalYear } from '@/lib/fiscal-year'
+import { getCurrentFiscalYear, getFiscalYearDateRange } from '@/lib/fiscal-year'
 import { calcLaborIndirectFromLabor } from '@/lib/labor-indirect-rate'
 import {
   PRODUCT_CATEGORIES,
@@ -130,6 +130,14 @@ type ScheduleResult = {
     actual_minutes: number
     qty_progress_pct: number | null
     minutes_progress_pct: number | null
+  }
+  overtime?: {
+    fiscal_year_end: string
+    weekday_extra_minutes: number
+    sunday_dates: string[]
+    finish_date: string
+    within_fiscal_year: boolean
+    note: string
   }
   warnings: string[]
 }
@@ -984,6 +992,9 @@ export default function ProductionSchedulePage() {
                 value={fiscalYear}
                 onChange={(e) => setFiscalYear(Number(e.target.value) || getCurrentFiscalYear())}
               />
+              <span className="mt-1 block text-xs text-slate-300">
+                {getFiscalYearDateRange(fiscalYear).start}〜{getFiscalYearDateRange(fiscalYear).end}
+              </span>
             </label>
           </div>
 
@@ -1260,7 +1271,8 @@ export default function ProductionSchedulePage() {
                 />
               </div>
               <div className="text-xs text-slate-300 space-y-1">
-                <p>稼働日LT: 着手〜完了の稼働日（土日除く）</p>
+                <p>稼働日LT: 着手〜完了の稼働日（土曜除く。日曜出勤日は含む）</p>
+                {result.overtime ? <p>{result.overtime.note}</p> : null}
                 <p>暦日LT: 着手〜完了のカレンダー日数</p>
                 <p>工程内訳: 各班の占有日数と期間</p>
               </div>
@@ -1445,6 +1457,8 @@ export default function ProductionSchedulePage() {
                   cells={result.calendar.cells}
                   modelLabel={(model) => masterModelName(model, modelNames)}
                   rangeStart={scheduleSpan?.start || result.start_date}
+                  sundayDates={result.overtime?.sunday_dates || []}
+                  weekdayExtraMinutes={result.overtime?.weekday_extra_minutes || 0}
                 />
               )}
             </div>

@@ -125,12 +125,17 @@ export default function ScheduleLotCalendar({
   cells,
   modelLabel,
   rangeStart,
+  sundayDates = [],
+  weekdayExtraMinutes = 0,
 }: {
   lots: ScheduleCalendarLot[]
   cells: ScheduleCalendarCell[]
   modelLabel: (model: string) => string
   rangeStart: string
+  sundayDates?: string[]
+  weekdayExtraMinutes?: number
 }) {
+  const sundaySet = useMemo(() => new Set(sundayDates), [sundayDates])
   const today = todayIso()
   const topScrollRef = useRef<HTMLDivElement>(null)
   const bodyScrollRef = useRef<HTMLDivElement>(null)
@@ -187,6 +192,12 @@ export default function ScheduleLotCalendar({
           <Legend className="bg-white text-slate-900" label="着手日" />
           <Legend className="bg-white text-slate-900" label="完了日" />
           <Legend className="bg-emerald-100 text-emerald-950" label="実績" />
+          {weekdayExtraMinutes > 0 ? (
+            <Legend className="bg-orange-100 text-orange-950" label={`平日 +${weekdayExtraMinutes}分`} />
+          ) : null}
+          {sundayDates.length > 0 ? (
+            <Legend className="bg-rose-200 text-rose-950" label="日曜出勤" />
+          ) : null}
         </div>
       </div>
 
@@ -215,6 +226,7 @@ export default function ScheduleLotCalendar({
                 width={width}
                 modelLabel={modelLabel}
                 actualByKey={actualByKey}
+                sundaySet={sundaySet}
               />
             </div>
           </>
@@ -240,6 +252,7 @@ export default function ScheduleLotCalendar({
                 dayWidth={28}
                 modelLabel={modelLabel}
                 actualByKey={actualByKey}
+                sundaySet={sundaySet}
                 compact
               />
             </div>
@@ -272,6 +285,7 @@ function CalendarGrid({
   dayWidth = DAY_W,
   modelLabel,
   actualByKey,
+  sundaySet,
   compact = false,
 }: {
   lots: ColoredLot[]
@@ -282,6 +296,7 @@ function CalendarGrid({
   dayWidth?: number
   modelLabel: (model: string) => string
   actualByKey: Map<string, number>
+  sundaySet: Set<string>
   compact?: boolean
 }) {
   return (
@@ -310,7 +325,7 @@ function CalendarGrid({
                 key={day.iso}
                 className={`flex shrink-0 flex-col items-center justify-center border-r border-slate-200 text-[11px] leading-tight ${
                   day.dow === 0 ? 'text-rose-600' : day.dow === 6 ? 'text-sky-700' : 'text-slate-600'
-                } ${day.iso === today ? 'bg-rose-50' : ''} ${day.monthStart ? 'shadow-[inset_2px_0_0_0_#64748b]' : ''}`}
+                } ${day.iso === today ? 'bg-rose-50' : ''} ${sundaySet.has(day.iso) ? 'bg-rose-100' : ''} ${day.monthStart ? 'shadow-[inset_2px_0_0_0_#64748b]' : ''}`}
                 style={{ width: dayWidth, height: DAY_H }}
               >
                 <span>{compact ? '' : WEEKDAYS[day.dow]}</span>
@@ -323,6 +338,7 @@ function CalendarGrid({
                 >
                   {day.day}
                 </span>
+                {sundaySet.has(day.iso) ? <span className="text-[9px] font-semibold text-rose-700">出勤</span> : null}
               </div>
             ))}
           </div>
